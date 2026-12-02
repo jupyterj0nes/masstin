@@ -6473,7 +6473,7 @@ impl eframe::App for Viewer {
     }
 }
 
-impl super::softwin::SoftApp for Viewer {
+impl softwin::SoftApp for Viewer {
     fn frame(&mut self, ui: &mut egui::Ui) {
         Viewer::frame(self, ui);
     }

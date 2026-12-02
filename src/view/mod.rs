@@ -18,8 +18,6 @@ pub(crate) mod theme;
 mod paths;
 mod present;
 mod query;
-pub(crate) mod soft;
-mod softwin;
 mod store;
 mod views;
 
@@ -47,7 +45,7 @@ pub struct Options {
 pub(crate) enum Backend {
     /// OpenGL through eframe: a GPU
     Glow,
-    /// the CPU rasteriser in a window of masstin's own (`softwin`)
+    /// the CPU rasteriser, in the window of the `softwin` crate
     Software,
 }
 
@@ -225,7 +223,11 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         Backend::Software => {
             crate::banner::print_info(&format!("Renderer: software, drawn by the CPU ({})", why));
             let ctx = egui::Context::default();
-            let info = format!("software · masstin's CPU rasteriser · {}", soft::simd_name());
+            // where a frame's time goes, under the name masstin has always given the switch
+            if let Some(v) = std::env::var_os("MASSTIN_VIEW_DEBUG").filter(|_| std::env::var_os("SOFTWIN_VIEW_DEBUG").is_none()) {
+                std::env::set_var("SOFTWIN_VIEW_DEBUG", v);
+            }
+            let info = format!("software · masstin's CPU rasteriser · {}", softwin::simd_name());
             let viewer = app::Viewer::create(&ctx, info, store, app_opts);
             softwin::run(viewport, ctx, viewer).map_err(Box::<dyn std::error::Error>::from)?;
         }

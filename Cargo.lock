@@ -2511,7 +2511,6 @@ dependencies = [
  "csv",
  "eframe",
  "egui",
- "egui-winit",
  "evtx",
  "ewf",
  "ext4-view",
@@ -2541,14 +2540,12 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
- "softbuffer",
- "strength_reduce",
+ "softwin",
  "systemd-journal-reader",
  "tar",
  "tokio",
  "vshadow",
  "walkdir",
- "winit",
  "winresource",
  "zip",
  "zstd 0.13.3",
@@ -4485,6 +4482,20 @@ dependencies = [
  "web-sys",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "softwin"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331f203bab7ab68c58490c19adfd40f60b2d2076b8a18cfaac8a3638e281b8e6"
+dependencies = [
+ "egui",
+ "egui-winit",
+ "log",
+ "softbuffer",
+ "strength_reduce",
+ "winit",
 ]
 
 [[package]]
