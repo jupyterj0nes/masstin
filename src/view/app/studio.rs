@@ -30,8 +30,9 @@ pub(super) const EVENT_TYPES: [(&str, &str); 4] = [
 ];
 
 /// The timeline's columns a rule fills, with what each is.
-pub(super) const COLUMNS: [(&str, &str, &str); 13] = [
+pub(super) const COLUMNS: [(&str, &str, &str); 14] = [
     ("time_created", "Time", "when it happened"),
+    ("time_base", "Time counts from", "only when the time is a count of seconds from an instant (a capture's start): that instant, as 2015-01-01T00:00:00Z. Empty for dates and Unix epochs"),
     ("computer", "Destination", "the machine logged on to (dst_computer)"),
     ("event_type", "Event", "the kind of line"),
     ("event_id", "Event ID", "the vendor's name or code for it"),
@@ -1126,6 +1127,7 @@ fn tab_columns(ui: &mut egui::Ui, st: &mut Studio) {
             });
             let value = here.as_ref().map(|r| match key {
                 "time_created" => r.time_created.clone(),
+                "time_base" => String::new(),
                 "computer" => r.computer.clone(),
                 "event_type" => r.event_type.clone(),
                 "event_id" => r.event_id.clone(),

@@ -1,0 +1,93 @@
+# =============================================================================
+# Masstin custom parser rule — LANL authentication data set (auth.txt)
+# =============================================================================
+#
+# Format covered:
+#   The authentication events of the Los Alamos National Laboratory
+#   "Comprehensive, Multi-Source Cyber-Security Events" data set: 58 days of
+#   a real enterprise network, with the logins of a red team labelled in
+#   redteam.txt. One event a line, nine fields:
+#
+#     time,source user@domain,destination user@domain,source computer,
+#     destination computer,authentication type,logon type,
+#     authentication orientation,success/failure
+#
+#     150885,U620@DOM1,U620@DOM1,C17693,C1003,NTLM,Network,LogOn,Success
+#
+#   `time` is not a date: it counts the seconds from the start of the
+#   capture. `time_base` places second 0 on 2015-01-01 00:00:00 UTC (the set
+#   was published in 2015; any instant would do, the hunt only compares days).
+#
+# Events covered:
+#   LogOn, Success   (SUCCESSFUL_LOGON)
+#   LogOn, Fail      (FAILED_LOGON)
+#
+#   Only the logons of a user account: the lines of a machine account
+#   (`C123$`, the Kerberos traffic of every workstation with the domain
+#   controllers) and of ANONYMOUS LOGON are not a person moving and are left
+#   out, as are the lines with an unknown (`?`) account or computer. TGT, TGS,
+#   AuthMap, ScreenLock / ScreenUnlock and LogOff lines are not logons.
+#   A logon of a machine to itself is written (a rule compares no two
+#   fields); the hunt leaves those rows out by itself.
+#
+# References:
+#   https://csr.lanl.gov/data/cyber1/
+#   A. D. Kent, "Comprehensive, Multi-Source Cyber-Security Events", Los
+#   Alamos National Laboratory, 2015, doi:10.17021/1179829
+# =============================================================================
+
+meta:
+  vendor: "Los Alamos National Laboratory"
+  product: "Comprehensive, Multi-Source Cyber-Security Events"
+  format: "auth.txt, 9 comma-separated fields, time in seconds from the start of the capture"
+  versions_tested: ["2015 release"]
+  description: "User-account logons between machines of the LANL data set, as a masstin timeline"
+  author: "masstin community"
+  reference_url: "https://csr.lanl.gov/data/cyber1/"
+
+prefilter:
+  contains_any:
+    - ",LogOn,"
+
+parsers:
+  - name: logon-success
+    match:
+      regex: '^\d+,[^,]*,[^,$? ]+@[^,?]*,[^,?]+,[^,?]+,[^,]*,[^,]*,LogOn,Success$'
+    extract:
+      type: regex
+      pattern: '^(?P<t>\d+),(?P<su>[^,@]*)@?(?P<sd>[^,]*),(?P<tu>[^,@]+)@(?P<td>[^,]*),(?P<src>[^,]+),(?P<dst>[^,]+),(?P<auth>[^,]*),(?P<lt>[^,]*),'
+    map:
+      time_created:        "${t}"
+      time_base:           "2015-01-01T00:00:00Z"
+      computer:            "${dst}"
+      event_type:          "SUCCESSFUL_LOGON"
+      event_id:            "LogOn"
+      logon_type:          "${lt}"
+      target_user_name:    "${tu}"
+      target_domain_name:  "${td}"
+      workstation_name:    "${src}"
+      subject_user_name:   "${su}"
+      subject_domain_name: "${sd}"
+      detail:              "${auth}"
+      filename:            "${__source_file}"
+
+  - name: logon-failure
+    match:
+      regex: '^\d+,[^,]*,[^,$? ]+@[^,?]*,[^,?]+,[^,?]+,[^,]*,[^,]*,LogOn,Fail$'
+    extract:
+      type: regex
+      pattern: '^(?P<t>\d+),(?P<su>[^,@]*)@?(?P<sd>[^,]*),(?P<tu>[^,@]+)@(?P<td>[^,]*),(?P<src>[^,]+),(?P<dst>[^,]+),(?P<auth>[^,]*),(?P<lt>[^,]*),'
+    map:
+      time_created:        "${t}"
+      time_base:           "2015-01-01T00:00:00Z"
+      computer:            "${dst}"
+      event_type:          "FAILED_LOGON"
+      event_id:            "LogOn"
+      logon_type:          "${lt}"
+      target_user_name:    "${tu}"
+      target_domain_name:  "${td}"
+      workstation_name:    "${src}"
+      subject_user_name:   "${su}"
+      subject_domain_name: "${sd}"
+      detail:              "${auth}"
+      filename:            "${__source_file}"

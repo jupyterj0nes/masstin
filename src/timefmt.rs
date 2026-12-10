@@ -115,6 +115,47 @@ pub fn normalise_for_csv_bounded(raw: &str, bound: Option<NaiveDate>) -> String 
     }
 }
 
+/// The instant a rule's `time_base` names: RFC 3339, `YYYY-MM-DD HH:MM:SS`
+/// (with `T` too, a fraction, a final `Z`) or a date alone, its midnight.
+/// UTC when it carries no offset.
+pub fn parse_base(raw: &str) -> Option<NaiveDateTime> {
+    let t = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t).or_else(|_| chrono::DateTime::parse_from_rfc3339(&t.replacen(' ', "T", 1))) {
+        return Some(dt.naive_utc());
+    }
+    let bare = t.trim_end_matches('Z').replacen(' ', "T", 1);
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&bare, f) {
+            return Some(dt);
+        }
+    }
+    NaiveDate::parse_from_str(t, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// A time kept as a count of seconds from an instant (a capture's start, a
+/// device's boot): `raw` seconds after `base`, as ISO UTC. The count is a
+/// whole number or one with a fraction, never negative. None when `raw` is
+/// not such a number or the sum is out of range; the caller then treats the
+/// value as any other time.
+pub fn seconds_from_base(raw: &str, base: NaiveDateTime) -> Option<String> {
+    let s = raw.trim().trim_matches('"');
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if whole.is_empty() || whole.len() > 12 || !whole.bytes().all(|c| c.is_ascii_digit()) || frac.len() > 9 || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if s.contains('.') && frac.is_empty() {
+        return None;
+    }
+    let secs: i64 = whole.parse().ok()?;
+    let nanos: i64 = if frac.is_empty() { 0 } else { format!("{:0<9}", frac).parse().ok()? };
+    let dt = base.checked_add_signed(chrono::Duration::try_seconds(secs)?)?.checked_add_signed(chrono::Duration::nanoseconds(nanos))?;
+    // past the four-digit years a timeline's time is written with: not a time
+    if dt.year() > 9999 {
+        return None;
+    }
+    Some(iso(dt))
+}
+
 fn iso(dt: NaiveDateTime) -> String {
     if dt.and_utc().timestamp_subsec_nanos() == 0 {
         dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -256,5 +297,46 @@ mod time_bound_tests {
         for bad in ["", "2026", "2026-13-05", "yesterday", "2026-01-05 25:00:00", "2026-01-05 10:20:30 +2", "20261-01-05", "2026-01-05 10:20:30 +9900", "ñññññññññññññññññññññ"] {
             assert_eq!(at(bad, false), "-", "{}", bad);
         }
+    }
+}
+
+#[cfg(test)]
+mod base_tests {
+    use super::{parse_base, seconds_from_base};
+
+    fn base(s: &str) -> chrono::NaiveDateTime {
+        parse_base(s).unwrap()
+    }
+
+    #[test]
+    fn a_count_of_seconds_is_added_to_the_base() {
+        let b = base("2015-01-01T00:00:00Z");
+        assert_eq!(seconds_from_base("0", b).unwrap(), "2015-01-01T00:00:00Z");
+        assert_eq!(seconds_from_base("1", b).unwrap(), "2015-01-01T00:00:01Z");
+        assert_eq!(seconds_from_base("86400", b).unwrap(), "2015-01-02T00:00:00Z");
+        assert_eq!(seconds_from_base("5011199", b).unwrap(), "2015-02-27T23:59:59Z", "the last second of LANL's 58 days");
+        assert_eq!(seconds_from_base(" 150885 ", b).unwrap(), "2015-01-02T17:54:45Z");
+        assert_eq!(seconds_from_base("1.5", b).unwrap(), "2015-01-01T00:00:01.500Z");
+        assert_eq!(seconds_from_base("\"7\"", b).unwrap(), "2015-01-01T00:00:07Z");
+    }
+
+    #[test]
+    fn the_base_is_read_in_the_shapes_a_rule_writes() {
+        for s in ["2015-01-01", "2015-01-01 00:00:00", "2015-01-01T00:00:00", "2015-01-01T00:00:00Z", "2015-01-01T01:00:00+01:00", "2015-01-01T00:00:00.000Z"] {
+            assert_eq!(seconds_from_base("60", base(s)).unwrap(), "2015-01-01T00:01:00Z", "{s}");
+        }
+        for bad in ["", "2015", "2015-13-01", "yesterday", "1420070400", "2015-01-01 25:00:00"] {
+            assert!(parse_base(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_count_is_left_to_the_usual_reading() {
+        let b = base("2015-01-01");
+        for bad in ["", "-1", "1e3", "12:00", "2015-01-01T00:00:00Z", "1.", ".5", "1.0000000001", "1234567890123", "abc", "1 2"] {
+            assert!(seconds_from_base(bad, b).is_none(), "{bad}");
+        }
+        // a count that would leave the calendar does not panic
+        assert!(seconds_from_base("999999999999", base("9999-12-31")).is_none());
     }
 }

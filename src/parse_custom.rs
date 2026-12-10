@@ -180,6 +180,18 @@ fn compile_rule_file(path: &Path, rf: RuleFile) -> Result<CompiledRuleFile, Stri
             _ => None,
         };
 
+        // E-RULE-TIME-BASE: `time_base` is the instant the rule's time counts
+        // seconds from; a literal one that is not an instant is said when the
+        // rule is read, not once per line
+        if let Some(tb) = p.map.get("time_base").map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains("${")) {
+            if crate::timefmt::parse_base(tb).is_none() {
+                return Err(format!(
+                    "parser #{} '{}': invalid map.time_base '{}' [E-RULE-TIME-BASE]: it is the instant the time counts seconds from, written as 2015-01-01T00:00:00Z, 2015-01-01 00:00:00 or 2015-01-01",
+                    idx, p.name, tb
+                ));
+            }
+        }
+
         let sub_extract_regex = match &p.sub_extract {
             Some(se) => match &se.extract {
                 Extract::Regex { pattern } => Some(
@@ -638,7 +650,8 @@ pub fn guess_extract(lines: &[String]) -> Extract {
 
 /// The rule library shipped with masstin (rules/), inside the binary: the
 /// studio's presets work wherever masstin is installed.
-pub const LIBRARY: [(&str, &str); 13] = [
+pub const LIBRARY: [(&str, &str); 14] = [
+    ("datasets/lanl-auth.yaml", include_str!("../rules/datasets/lanl-auth.yaml")),
     ("firewall/checkpoint-admin.yaml", include_str!("../rules/firewall/checkpoint-admin.yaml")),
     ("firewall/cisco-asa.yaml", include_str!("../rules/firewall/cisco-asa.yaml")),
     ("firewall/fortinet-fortigate.yaml", include_str!("../rules/firewall/fortinet-fortigate.yaml")),
@@ -848,10 +861,15 @@ fn build_log_data(
         // vendor timestamps the fallback reads (asctime, epoch) are written
         // as ISO UTC so the CSV stays homogeneous; masstin's own shapes
         // are kept as they come
-        time_created: crate::timefmt::normalise_for_csv_bounded(
-            &get("time_created"),
-            ctx.get("__year_bound").and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()),
-        ),
+        time_created: {
+            let raw = get("time_created");
+            // `time_base`: the time is a count of seconds from that instant
+            // (LANL's auth.txt counts from the start of its capture)
+            let from_base = crate::timefmt::parse_base(&get("time_base")).and_then(|b| crate::timefmt::seconds_from_base(&raw, b));
+            from_base.unwrap_or_else(|| {
+                crate::timefmt::normalise_for_csv_bounded(&raw, ctx.get("__year_bound").and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()))
+            })
+        },
         computer: get("computer"),
         event_type: get("event_type"),
         event_id: get("event_id"),
@@ -1025,5 +1043,77 @@ date=2026-11-10 time=09:00:00 devname="FGT-LEO" type="event" subtype="system" ac
         assert_eq!(substitute("${host|src_user_name}", &ctx), "gw1");
         assert_eq!(substitute("${nope|also_nope}-", &ctx), "-");
         assert_eq!(substitute("${host}", &ctx), "gw1");
+    }
+}
+
+#[cfg(test)]
+mod time_base_tests {
+    use super::*;
+
+    const RULE: &str = r#"
+parsers:
+  - name: logon
+    match:
+      contains: ["LogOn"]
+    extract:
+      type: csv
+      fields_by_index:
+        0: t
+        3: src
+        4: dst
+    map:
+      time_created: "${t}"
+      time_base: "2015-01-01T00:00:00Z"
+      computer: "${dst}"
+      workstation_name: "${src}"
+      event_type: "SUCCESSFUL_LOGON"
+"#;
+
+    fn first(rule: &str, line: &str) -> LogData {
+        let e = Engine::from_rule(rule_from_yaml(rule).unwrap()).unwrap();
+        e.eval(line, "auth.txt", 1, "").record.expect("a record")
+    }
+
+    #[test]
+    fn a_time_counted_from_a_base_becomes_a_date() {
+        let r = first(RULE, "150885,U1@DOM1,U1@DOM1,C1,C2,NTLM,Network,LogOn,Success");
+        assert_eq!(r.time_created, "2015-01-02T17:54:45Z");
+        assert_eq!(r.computer, "C2");
+    }
+
+    #[test]
+    fn without_a_base_the_time_is_read_as_before() {
+        let rule = RULE.replace("      time_base: \"2015-01-01T00:00:00Z\"\n", "");
+        assert_eq!(first(&rule, "150885,U1@DOM1,U1@DOM1,C1,C2,NTLM,Network,LogOn,Success").time_created, "150885", "six digits are no epoch");
+        assert_eq!(first(&rule, "1684862313,U1@DOM1,U1@DOM1,C1,C2,NTLM,Network,LogOn,Success").time_created, "2023-05-23T17:18:33Z", "an epoch still is");
+    }
+
+    #[test]
+    fn a_time_that_is_no_count_is_read_as_before_even_with_a_base() {
+        let r = first(RULE, "2026-03-15 10:00:00,U1@DOM1,U1@DOM1,C1,C2,NTLM,Network,LogOn,Success");
+        assert_eq!(r.time_created, "2026-03-15 10:00:00");
+    }
+
+    #[test]
+    fn a_base_that_is_no_instant_refuses_the_rule_with_its_code() {
+        let rule = RULE.replace("2015-01-01T00:00:00Z", "the first of January");
+        let err = Engine::from_rule(rule_from_yaml(&rule).unwrap()).err().expect("refused");
+        assert!(err.contains("[E-RULE-TIME-BASE]"), "{err}");
+        assert!(err.contains("the first of January") && err.contains("'logon'"), "{err}");
+    }
+
+    #[test]
+    fn the_lanl_rule_reads_its_sample() {
+        let text = LIBRARY.iter().find(|l| l.0 == "datasets/lanl-auth.yaml").unwrap().1;
+        let e = Engine::from_rule(rule_from_yaml(text).unwrap()).unwrap();
+        let sample = include_str!("../rules/datasets/samples/lanl-auth.sample.log");
+        let rows: Vec<LogData> = sample.lines().enumerate().filter_map(|(n, l)| e.eval(l, "auth.txt", n + 1, "").record).collect();
+        // of the sample's lines: the logons of a user account between two machines, worked or refused
+        assert_eq!(rows.len(), 4, "{:?}", rows.iter().map(|r| r.time_created.clone()).collect::<Vec<_>>());
+        assert_eq!(rows[0].time_created, "2015-01-01T00:00:01Z");
+        assert_eq!((rows[0].workstation_name.as_str(), rows[0].computer.as_str(), rows[0].target_user_name.as_str(), rows[0].target_domain_name.as_str()), ("C1", "C2", "U1", "DOM1"));
+        assert_eq!(rows.iter().filter(|r| r.event_type == "FAILED_LOGON").count(), 1);
+        assert!(rows.iter().all(|r| !r.target_user_name.ends_with('$') && !r.target_user_name.starts_with("ANONYMOUS")));
+        assert_eq!(rows[3].time_created, "2015-01-09T00:00:00Z", "day 8 of the capture");
     }
 }

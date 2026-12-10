@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `parse-custom` / `parse --rules`: **a time counted in seconds from an instant is read (`time_base`).** Some logs and data sets keep no date, only the seconds since a start (a capture, a boot); a rule wrote that number as it came and nothing downstream could read it. `time_base: "2015-01-01T00:00:00Z"` in a parser's `map` makes `time_created` that instant plus the count (`150885` becomes `2015-01-02T17:54:45Z`; a fraction is kept). A value that is not a count is read as before; a `time_base` that is not an instant refuses the rule when it is read (`E-RULE-TIME-BASE`). The rule studio has it as a column, *Time counts from* ([docs/custom-parsers.md](docs/custom-parsers.md)).
+- Rule library: **`datasets/lanl-auth.yaml`**, the authentication events of the Los Alamos "Comprehensive, Multi-Source Cyber-Security Events" set as a masstin timeline: the logons of user accounts between machines, worked or refused, with the set's seconds placed from 2015-01-01.
+- `view`: Help > docs/viewer.md opened a repository that does not exist; it opens the manual of the repository `Cargo.toml` names.
+- The hunt's date is said as what it is in the window, the README and the docs: the earliest day the attacker could have been in (it read "the investigation starts"). `--investigation-from` keeps its name.
 - **The window drawn without a GPU is the softwin crate's.** The viewer carried its own copy of the window that draws with the CPU (a remote desktop, a server, a VM without a GPU driver); that code is now the [softwin](https://github.com/jupyterj0nes/softwin) crate, shared with the other tools. With it the viewer takes what was added to that window since: only the tiles of the picture that changed are drawn again and handed to the screen, and a cheap frame may come up to 60 times a second instead of 30. `--renderer` and `MASSTIN_VIEW_DEBUG` work as before.
 
 ## v1.5.1 — 2026-11-25
