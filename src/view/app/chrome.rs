@@ -369,7 +369,7 @@ impl Viewer {
                 }
                 if icon_button(ui, ic::BOOK_OPEN, "docs/viewer.md").on_hover_text("The viewer's manual, in the browser").clicked() {
                     ui.close();
-                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/c00pr/masstin/blob/main/docs/viewer.md"));
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(MANUAL_URL));
                 }
                 ui.separator();
                 if icon_button(ui, ic::INFO, &format!("About masstin {}", env!("CARGO_PKG_VERSION"))).clicked() {
@@ -1766,5 +1766,54 @@ mod tests {
         assert_eq!(pick_brush_dragging(100.0, 140.0, 100.0, 300.0), Brush::From);
         assert_eq!(pick_brush_dragging(300.0, 250.0, 100.0, 300.0), Brush::To);
         assert_eq!(pick_brush_dragging(200.0, 230.0, 100.0, 300.0), Brush::Scrub);
+    }
+}
+
+/// The viewer's manual on the web, for Help > docs/viewer.md: under the repository Cargo.toml names,
+/// so the link follows the repository and cannot point at one that does not exist.
+pub(crate) const MANUAL_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/viewer.md");
+
+#[cfg(test)]
+mod manual_link_tests {
+    use super::MANUAL_URL;
+
+    #[test]
+    fn the_manual_link_is_under_the_repository_of_cargo_toml() {
+        assert_eq!(MANUAL_URL, "https://github.com/jupyterj0nes/masstin/blob/main/docs/viewer.md");
+        assert!(MANUAL_URL.starts_with(env!("CARGO_PKG_REPOSITORY")));
+    }
+
+    #[test]
+    fn the_manual_the_link_opens_is_in_the_repository() {
+        let file = MANUAL_URL.rsplit("/blob/main/").next().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        assert!(path.is_file(), "{} is not in the repository", path.display());
+    }
+
+    #[test]
+    fn no_source_file_links_to_a_repository_of_another_owner() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        let mut bad = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    for (n, line) in text.lines().enumerate() {
+                        let mut rest = line;
+                        while let Some(at) = rest.find("github.com/") {
+                            rest = &rest[at + "github.com/".len()..];
+                            if rest.contains("/masstin") && !rest.starts_with("jupyterj0nes/masstin") && rest.split('/').nth(1).is_some_and(|r| r.starts_with("masstin")) {
+                                bad.push(format!("{}:{}", path.display(), n + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "links to a masstin repository of another owner: {bad:?}");
     }
 }
