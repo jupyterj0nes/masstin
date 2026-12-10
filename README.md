@@ -26,7 +26,7 @@
 ## From the evidence to the story
 
 1. **Any evidence, as it comes.** Drag the case folder onto the window: disk images, cloud snapshots, KAPE / Velociraptor / UAC triages, loose EVTX, Linux and macOS logs, mixed as they came. Nothing to mount, nothing to convert. Masstin looks inside, says what it found, reads file systems, shadow copies and deleted logs straight from the images, and writes one timeline with the same columns whatever the source. From a terminal it is one action, `masstin -a parse -d <folder>`. [Parsing →](docs/parsing.md)
-2. **It finds the intrusion for you.** No rules to write. Give `graph-hunt` the day the investigation starts: every connection after it is weighed against what the network did before, and what survives a false-discovery-rate test lights up, most unusual first, each finding with its reason in words. The only number you choose is the FDR. [graph-hunt →](docs/graph-hunt.md)
+2. **It finds the intrusion for you.** No rules to write. Give `graph-hunt` the earliest day the attacker could have been in: every connection from that day on is weighed against what the network did before, and what survives a false-discovery-rate test lights up, most unusual first, each finding with its reason in words. The only number you choose is the FDR. [graph-hunt →](docs/graph-hunt.md)
 3. **How the attacker moved.** Hosts drawn as the machines they are, the accounts on the lines. Open a host's neighbourhood, ask for the time-respecting paths from one host to another or for everything a suspect host reached, and the route stands out of the whole picture hop by hop. The questions an analyst asks of a login graph are on a menu, and your verdicts and notes go back into the timeline. [The viewer →](docs/viewer.md)
 4. **A video for your client.** Tell each step in your own words and masstin replays the intrusion connection by connection, with the clock and your captions, and records it as an MP4 or a GIF next to the evidence. *Tools › Film the window* records the window itself as you work. [Presentation and recording →](docs/viewer.md#presentation-and-recording)
 
@@ -113,9 +113,9 @@ Every source lands in the same CSV: 14 columns that describe the login and five 
 A connection is one origin logging in to one destination with one account on one day. Connections that already happened on a baseline day are habitual and never reported. For the new ones, what is new about the connection and what its origin did that day (first-time destination, an account the origin never used, a sweep of failures, a refused attempt followed by a login with another account, an account that belongs to another machine, a crossing between communities, a causal path through a pivot…) are measured against the baseline and combined into one empirical p-value per connection; Benjamini-Hochberg across the window controls the false discovery rate you asked for. [The statistics →](docs/graph-hunt-statistics.md)
 
 <div align="center">
-  <img src="resources/masstin-hunt.gif" alt="the hunt in masstin's window: the date the investigation starts, the scan, the findings lighting up on the map, the ranked list with each finding's reason in words, and a verdict with a note saved into the timeline"/>
+  <img src="resources/masstin-hunt.gif" alt="the hunt in masstin's window: the earliest day the attacker could have been in, the scan, the findings lighting up on the map, the ranked list with each finding's reason in words, and a verdict with a note saved into the timeline"/>
   <br>
-  <em>The hunt in the window. It asks when the investigation starts and nothing else; what does not fit the network's own past lights up, most unusual first, each finding with its reason in words, and your verdict and note go into the timeline.</em>
+  <em>The hunt in the window. It asks one thing, the earliest day the attacker could have been in; what does not fit the network's own past lights up, most unusual first, each finding with its reason in words, and your verdict and note go into the timeline.</em>
 </div>
 
 | Case | What is known | What graph-hunt reports, no seed, no hint |

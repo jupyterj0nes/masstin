@@ -1,13 +1,13 @@
 //! The record of a hunt, kept in the file of the timeline it was written
 //! into (`<timeline>.masstin`, key `hunt`; see `timeline_file`). The hunt columns of a timeline say what every
 //! row is (significant, candidate, baseline…) but not what the hunt was run
-//! with; a timeline hunted with one start of the investigation and read
+//! with; a timeline hunted from one day and read
 //! later next to others hunted with another cannot be told apart by its
-//! rows. The record says it: the start of the investigation, the end of the
+//! rows. The record says it: the day the hunt starts from, the end of the
 //! window when one was given, alpha, the masstin that hunted and when.
 //!
 //! The 19 columns are not touched by this. A timeline that travels without
-//! its record still shows the day the investigation started: the first day
+//! its record still shows the day its hunt started from: the first day
 //! whose rows are not `baseline` (see `docs/csv-format.md`).
 
 use serde::{Deserialize, Serialize};
@@ -114,13 +114,13 @@ pub struct Previous {
     pub hunted_rows: u64,
     pub significant: u64,
     /// the last day with `baseline` rows and the first with judged ones
-    /// (`YYYY-MM-DD`): the investigation started between them
+    /// (`YYYY-MM-DD`): the hunt started between them
     pub last_baseline_day: String,
     pub first_judged_day: String,
 }
 
 impl Previous {
-    /// The start of the investigation of that hunt, in words: exact from
+    /// The day that hunt started from, in words: exact from
     /// the record, else read off the rows (to the day).
     pub fn started(&self) -> String {
         match &self.record {

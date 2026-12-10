@@ -5,7 +5,7 @@
 //! last third of the timeline, a false discovery rate of 5 %, every
 //! detector, the verdicts written into the timeline). The steps:
 //!
-//! 1. When: where the investigation starts (before it, the network's
+//! 1. When: the earliest day the attacker could have been in (before it, the network's
 //!    normal), and where it ends if not with the timeline.
 //! 2. What you know (optional): the hosts, addresses or accounts known to
 //!    be compromised, from which the incident is rebuilt hop by hop
@@ -127,7 +127,7 @@ impl HuntForm {
     /// What is wrong with the form, said for the analyst; None when it runs.
     pub fn problem(&self) -> Option<&'static str> {
         if parse_time(&self.from).is_none() {
-            return Some("the investigation needs a start: a full date and time");
+            return Some("the hunt needs its start, the earliest day the attacker could have been in: a full date and time");
         }
         if !self.end.trim().is_empty() && parse_time(&self.end).is_none() {
             return Some("the end is not a full date and time");
@@ -430,8 +430,8 @@ impl Viewer {
     }
 
     fn hunt_step_when(&mut self, ui: &mut egui::Ui) {
-        hint(ui, "The hunt learns what is normal for this network from the time before the investigation starts, then tests every connection after it against that: what is new, and how unusual. Run straight to the end and the usual hunt runs.");
-        theme::section(ui, "The investigation starts");
+        hint(ui, "The hunt learns what is normal for this network from the time before the attacker could have been in, then tests every connection after it against that: what is new, and how unusual. Give the earliest day that could be: a later one puts the attacker's own logins into the normal. Run straight to the end and the usual hunt runs.");
+        theme::section(ui, "The earliest day the attacker could have been in");
         ui.horizontal(|ui| {
             time_field(ui, &mut self.hunt_form.from, "YYYY-MM-DD HH:MM:SS");
             if ui.button("the window's From").on_hover_text("The time strip's left handle").clicked() {
@@ -458,7 +458,7 @@ impl Viewer {
         if self.hunt_form.seeded() {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Logins that start the chain from").color(theme::MUTED));
-                time_field(ui, &mut self.hunt_form.seed_from, "the investigation's start");
+                time_field(ui, &mut self.hunt_form.seed_from, "the hunt's start");
                 ui.label(egui::RichText::new("to").color(theme::MUTED));
                 time_field(ui, &mut self.hunt_form.seed_to, "its end");
             });

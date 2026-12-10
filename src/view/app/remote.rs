@@ -252,7 +252,7 @@ impl DbForm {
             }
             DbOp::Hunt => {
                 if parse_time(&self.hunt_from).is_none() {
-                    return Some("the investigation needs a start: a full date and time");
+                    return Some("the hunt needs its start, the earliest day the attacker could have been in: a full date and time");
                 }
                 if !self.alpha.trim().parse::<f64>().map_or(false, |a| a > 0.0 && a < 1.0) {
                     return Some("the false discovery rate is a number between 0 and 1");

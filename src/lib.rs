@@ -367,7 +367,7 @@ pub struct Cli {
     /// `<name>.hunt-<YYYY-MM-DD of --investigation-from>.csv`, and the one
     /// given keeps the hunt it had (the line `New timeline: OLD -> NEW`
     /// names it). Whatever the answer, masstin says that the timeline was
-    /// hunted before and with what: the start of the investigation, alpha
+    /// hunted before and with what: the day it started from, alpha
     /// and the date of that hunt from its record
     /// (kept in `<name>.masstin`, written by every hunt next to the timeline),
     /// or, without a record, the days between which it started, read off

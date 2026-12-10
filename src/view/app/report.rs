@@ -250,10 +250,62 @@ impl Viewer {
     }
 }
 
-const HELP_SIGNIFICANT: &str = "significant: a connection new after the start of the investigation, rarer than chance at the alpha you asked (0.05: one in twenty) once every test of the run is taken together (Benjamini-Hochberg). The strongest state.";
+const HELP_SIGNIFICANT: &str = "significant: a connection new from the earliest day the attacker could have been in on, rarer than chance at the alpha you asked (0.05: one in twenty) once every test of the run is taken together (Benjamini-Hochberg). The strongest state.";
 const HELP_CANDIDATE: &str = "candidate: a connection new after the start, tested, but not rare enough to be significant at the alpha. Worth a look, not an alarm.";
-const HELP_HABITUAL: &str = "habitual: a connection the network already made before the start of the investigation. Not tested (p = 1).";
+const HELP_HABITUAL: &str = "habitual: a connection the network already made before the earliest day the attacker could have been in. Not tested (p = 1).";
 const HELP_NOT_EVALUATED: &str = "not evaluated: a row the hunt could not test, for instance a destination with no comparable coverage in the baseline.";
-const HELP_BASELINE: &str = "baseline: a row before the start of the investigation. It is what the new connections are compared against.";
+const HELP_BASELINE: &str = "baseline: a row before the earliest day the attacker could have been in. It is what the new connections are compared against.";
 const HELP_STATE: &str = "What the hunt made of the connection: significant (rarer than chance at the alpha), candidate (new and tested, not rare enough), habitual (seen before the start), not evaluated, baseline (before the start). Hover a value for more.";
 const HELP_SCORE: &str = "hunt_score: how rare the connection is among the connections of normal days, 0 to 100 (-10 log10 of the share of baseline connections that look at least as unusual). 0: like any other. 13: one in twenty. 20: one in a hundred. 30: one in a thousand. 40: one in ten thousand. The same scale as the rules of the other tools; whether it is significant is the state, not the score. The slider below keeps only the rows at or above a score.";
+
+#[cfg(test)]
+mod wording_tests {
+    use super::{HELP_BASELINE, HELP_HABITUAL, HELP_SIGNIFICANT};
+
+    const DAY: &str = "the earliest day the attacker could have been in";
+
+    /// The date the hunt takes is not the day the analyst starts working: it is the earliest day
+    /// the attacker could have been in. The three states are explained with it.
+    #[test]
+    fn the_states_are_explained_with_the_day_the_attacker_could_have_been_in() {
+        for help in [HELP_SIGNIFICANT, HELP_HABITUAL, HELP_BASELINE] {
+            assert!(help.contains(DAY), "{help}");
+        }
+    }
+
+    /// The wording that confused that date with the start of the analyst's work is in no source
+    /// file, nor in the README or the docs.
+    #[test]
+    fn nothing_calls_that_date_the_start_of_the_investigation() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let old = [["investigation", "starts"].join(" "), ["start of the", "investigation"].join(" "), ["investigation", "started"].join(" "), ["investigation's", "start"].join(" ")];
+        let mut files = vec![root.join("README.md")];
+        let mut dirs = vec![root.join("src"), root.join("docs")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs" || e == "md") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap_or_default().to_lowercase();
+            for (n, line) in text.lines().enumerate() {
+                if old.iter().any(|o| line.contains(o.as_str())) {
+                    bad.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "the old wording is back: {bad:?}");
+    }
+
+    #[test]
+    fn the_readme_asks_for_that_day() {
+        let readme = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+        assert_eq!(readme.matches(DAY).count(), 3);
+    }
+}
