@@ -118,8 +118,8 @@ A connection is one origin logging in to one destination with one account on one
 
 | Case | What is known | What graph-hunt reports, no seed, no hint |
 |---|---|---|
-| **DFIR Madness "Szechuan sauce"**: 2 disk images, 5,916 rows, 2 days of logs | One external IP enters the DC over RDP and goes on to a workstation | 0 significant: with one baseline day there is no null to test against, and it says so instead of inventing a threshold. With that IP as `--seed`, the 4-hop chain with its certainties. |
 | **LANL authentication set**: 21.3 M rows, 749 labelled red-team logins | Four red-team machines; 444 red-team connections in the window | 204 significant: 185 red team plus one unlabelled machine that failed on 47 hosts and then logged in with 7 new accounts. The first 83 rows are all red team; 0 significant on an incident-free period. |
+| **DFIR Madness "Szechuan sauce"**: 2 disk images, 5,948 rows, 3 days of logs | One external IP enters the DC over RDP and goes on to a workstation | Of the 13 connections of that day, 4 are habitual and 9 are new, the attacker's among them, each with what is new about it (an origin never seen, an account that never logged in there). None is called significant: one baseline day is not enough to measure a probability, and the hunt says so instead of inventing a threshold. With that IP as `--seed`, the whole chain: external IP, domain controller, workstation. |
 
 ## Documentation
 
