@@ -6,6 +6,8 @@
   <strong>Lateral movement tracker for anything.</strong>
   <br>
   Every login from every log you have, in one timeline. One statistical hunt over it. A window that shows who went where. One binary: no SIEM, no database, no plugins.
+  <br>
+  It works offline. It opens a connection only when you ask it to: to the Cortex XDR tenant you name, or to the Neo4j or Memgraph server you load a graph into. No telemetry, no update checks.
   <br><br>
 
   [![Release](https://img.shields.io/github/v/release/jupyterj0nes/masstin?label=release)](https://github.com/jupyterj0nes/masstin/releases/latest)
