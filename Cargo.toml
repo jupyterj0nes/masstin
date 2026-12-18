@@ -1,6 +1,6 @@
 [package]
 name = "masstin"
-version = "1.5.1"
+version = "1.5.2"
 edition = "2021"
 description = "Lateral movement tracker for anything: every login from Windows event logs, Linux and macOS logs, forensic images (E01, VMDK, VHDX, QCOW2, raw; no mounting) and triage packages in one timeline, a statistical hunt over it and a graph viewer. One binary for Windows, Linux and macOS."
 authors = ["Tono Diaz (@jupyterj0nes)"]
@@ -49,6 +49,11 @@ lvm2 = "0.0.3"
 rust-fs-xfs = { version = "0.14", default-features = false }
 rust-fs-core = { version = "0.3", default-features = false }
 nt_hive2 = "4"
+# Registry hives read the forensic way: dirty hives get their .LOG1/.LOG2 found
+# and replayed, deleted keys recovered from the free cells, and every nt_hive2
+# call is panic-safe (a corrupt cell skips that hive, it does not abort the run).
+# Shares nt_hive2 4 and blockcarve with masstin; used by parse_mountpoints.
+dirtyhive = "0.2.1"
 serde_yaml_ng = "0.10"
 ipnet = "2"
 systemd-journal-reader = "0.1.1"

@@ -359,9 +359,9 @@ dependencies = [
 
 [[package]]
 name = "blockcarve"
-version = "0.1.2"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cae4e609db8924cdab9751b57475fade9da2b30642f4f81412efb6837943717"
+checksum = "ef87bfd653f59d13474ea9ceb2db427ce031d61e44e83c0ef6ea4e1a8d6c5396"
 dependencies = [
  "walkdir",
 ]
@@ -950,6 +950,18 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "subtle",
+]
+
+[[package]]
+name = "dirtyhive"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdb5617ec977a08093aacf539b7db544c8029b6e23a5fe6a53cf5008ffc0b8cf"
+dependencies = [
+ "blockcarve",
+ "chrono",
+ "nt_hive2",
+ "walkdir",
 ]
 
 [[package]]
@@ -2500,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "masstin"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "blockcarve",
  "chrono",
@@ -2509,6 +2521,7 @@ dependencies = [
  "color_quant",
  "console 0.15.8",
  "csv",
+ "dirtyhive",
  "eframe",
  "egui",
  "evtx",

@@ -23,8 +23,24 @@ fn detach_own_console() {
     }
 }
 
+/// While a damaged hive is being repaired (hive_repair), the registry reader is
+/// asked what it can read cell by cell: each cell it cannot read panics once,
+/// caught inside the repair. Those probing panics are not events — their count
+/// is reported by the repair summary — so the hook stays silent while probing.
+/// Every other panic keeps the behaviour it had (backtrace, RUST_BACKTRACE).
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if masstin::hive_repair::probing() {
+            return;
+        }
+        previous(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() {
+    install_panic_hook();
     // Hidden mode: when MASSTIN_VALIDATE_EVTX is set, this process is a child
     // spawned by parse-carve's phase-2 validation to parse a single synthetic
     // EVTX in full isolation. The alloc_error path in the evtx crate

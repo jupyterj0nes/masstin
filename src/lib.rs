@@ -57,6 +57,10 @@ mod parse_tasks;
 pub use crate::parse_tasks::*;
 mod parse_mountpoints;
 pub use crate::parse_mountpoints::*;
+// In-memory repair of a damaged hive (ported from faramir): when nt_hive2
+// panics on a cell, rebuild a walkable copy from the cells it can read.
+// `pub` so the binary's panic hook can call hive_repair::probing().
+pub mod hive_repair;
 pub mod parse_carve;
 pub use crate::parse_carve::validate_evtx_file;
 pub mod parse_custom;

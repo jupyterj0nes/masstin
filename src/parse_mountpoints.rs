@@ -4,25 +4,31 @@
 //   Each ##SERVER#SHARE subkey under MountPoints2 indicates the user
 //   connected to a remote share — with LastWriteTime as timestamp.
 //
-//   A dirty hive first gets its .LOG1/.LOG2 replayed in memory with
-//   blockcarve::hive_logs (shared with faramir and caarea): new-format entries
-//   verified by their Marvin32 hashes, old Windows 7/8 DIRT logs too. The
-//   result is read with nt_hive2. Deleted ##SERVER#SHARE keys are recovered
-//   from the free cells of the replayed hive with blockcarve::hive_cells, so
-//   a connection the user removed from Explorer still shows up.
+//   Hives are read through the `dirtyhive` crate (shared with faramir): a dirty
+//   hive first gets its .LOG1/.LOG2 found and replayed in memory (new-format
+//   entries verified by their Marvin32 hashes, old Windows 7/8 DIRT logs too),
+//   then the clean copy is handed to nt_hive2. Every nt_hive2 call dirtyhive
+//   makes is wrapped: a hive with a corrupt/unreadable cell is skipped with a
+//   diagnostic instead of panicking the whole run (nt_hive2 reads cells lazily,
+//   so a bad cell only surfaces while the tree is walked — see parse_hostcfg
+//   for the same guard on the SYSTEM hive). Deleted ##SERVER#SHARE keys are
+//   recovered from the free cells of the replayed hive, so a connection the
+//   user removed from Explorer still shows up.
 // =============================================================================
 
-use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-use nt_hive2::{CleanHive, Hive, HiveParseMode, SubPath};
+use dirtyhive::{Deleted, Hive, LogPolicy, OpenOptions};
 
 use crate::parse::LogData;
 
-const MOUNTPOINTS2_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2";
+/// The MountPoints2 key, split into its components for a case-insensitive walk
+/// (dirtyhive 0.2 has no path lookup, so the tree is descended by name).
+const MOUNTPOINTS2_PATH: [&str; 6] = ["Software", "Microsoft", "Windows", "CurrentVersion", "Explorer", "MountPoints2"];
 
-type HiveImage = Hive<Cursor<Vec<u8>>, CleanHive>;
+/// ISO-8601, UTC, the shape the timeline uses.
+const TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%S+00:00";
 
 /// Parse all NTUSER.DAT files in a directory and extract MountPoints2 entries.
 /// Files should be named: username_NTUSER.DAT
@@ -49,41 +55,31 @@ pub fn parse_mountpoints(ntuser_dir: &Path, src_hostname: &str) -> Vec<LogData> 
         if crate::parse::is_debug_mode() {
             eprintln!("[DEBUG] MountPoints2: parsing {}'s NTUSER.DAT...", username);
         }
-        match parse_single_ntuser(path, &username, src_hostname) {
-            Ok(new_events) => {
+        // dirtyhive already makes every nt_hive2 call panic-safe; this
+        // catch_unwind is a final net around the whole read (and masstin's own
+        // code around it) so one hive can never abort the run, matching
+        // parse_hostcfg's guard on the SYSTEM hive.
+        match catch_unwind(AssertUnwindSafe(|| parse_single_ntuser(path, &username, src_hostname))) {
+            Ok(Ok(new_events)) => {
                 if crate::parse::is_debug_mode() {
                     eprintln!("[DEBUG] MountPoints2: {} remote shares from {}", new_events.len(), username);
                 }
                 events.extend(new_events);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 if crate::parse::is_debug_mode() {
                     eprintln!("[DEBUG] MountPoints2: FAILED {}: {}", filename, e);
+                }
+            }
+            Err(_) => {
+                if crate::parse::is_debug_mode() {
+                    eprintln!("[DEBUG] MountPoints2: PANIC parsing {} (dirty/corrupt hive cell), skipping this hive", filename);
                 }
             }
         }
     }
 
     events
-}
-
-/// Reads a hive and replays its `.LOG` / `.LOG1` / `.LOG2` when it is dirty. Returns the bytes
-/// (base block and bins, marked clean once replayed) and the nt_hive2 view over them. A hive
-/// whose logs are missing or unusable is read in its on-disk state.
-fn open_hive(path: &Path) -> Result<(Vec<u8>, HiveImage), String> {
-    let label = path.display().to_string();
-    let raw = std::fs::read(path).map_err(|e| format!("{label}: {e}"))?;
-    let replay = blockcarve::hive_logs::replay_beside(path, &raw);
-    if crate::parse::is_debug_mode() && !replay.outcome.applied() && blockcarve::hive_logs::is_dirty(&raw) {
-        eprintln!("[DEBUG] MountPoints2: {label}: transaction logs not applied ({:?}), using the on-disk state", replay.outcome);
-    }
-    let bytes = replay.data.into_owned();
-    let reader = Cursor::new(bytes.clone());
-    match catch_unwind(AssertUnwindSafe(|| Hive::new(reader, HiveParseMode::NormalWithBaseBlock))) {
-        Ok(Ok(h)) => Ok((bytes, h.treat_hive_as_clean())),
-        Ok(Err(e)) => Err(format!("{label}: {e}")),
-        Err(_) => Err(format!("{label}: the hive reader panicked")),
-    }
 }
 
 /// `##SERVER#SHARE` -> (`\\SERVER\SHARE`, `SERVER`), for network share keys only.
@@ -126,69 +122,141 @@ fn event(timestamp: String, server: &str, unc_path: &str, username: &str, src_ho
     }
 }
 
-/// Parse a single NTUSER.DAT and extract MountPoints2 remote share entries, live and deleted.
-fn parse_single_ntuser(path: &Path, username: &str, src_hostname: &str) -> Result<Vec<LogData>, String> {
-    let mut events = Vec::new();
-    let (bytes, mut hive) = open_hive(path)?;
-    let dat_path_str = path.to_string_lossy().to_string();
-
-    // Live keys
-    let root = hive.root_key_node().map_err(|e| format!("Cannot read the root key: {e}"))?;
-    if let Ok(Some(mp2_rc)) = root.subpath(MOUNTPOINTS2_KEY, &mut hive) {
-        let mp2 = mp2_rc.borrow();
-        let live: Vec<(String, String)> = match mp2.subkeys(&mut hive) {
-            Ok(subkeys) => subkeys
-                .iter()
-                .map(|sub| {
-                    let sub = sub.borrow();
-                    (sub.name().to_string(), sub.timestamp().format("%Y-%m-%dT%H:%M:%S+00:00").to_string())
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        for (name, timestamp) in live {
-            let Some((unc_path, server)) = share_of(&name) else { continue };
-            events.push(event(timestamp, &server, &unc_path, username, src_hostname, &dat_path_str, false));
-        }
-    }
-
-    // Deleted keys still in free cells of the replayed hive
-    if let Some(scan) = blockcarve::hive_cells::scan(&bytes) {
-        for dk in &scan.deleted_keys {
-            let parent = dk.path_tail().rsplit_once('\\').map(|(p, _)| p).unwrap_or("");
-            if !parent.to_ascii_lowercase().ends_with("\\mountpoints2") && !parent.eq_ignore_ascii_case("MountPoints2") {
-                continue;
-            }
-            let Some((unc_path, server)) = share_of(&dk.key.name) else { continue };
-            let timestamp = filetime_to_iso(dk.key.timestamp_filetime);
-            if timestamp.is_empty() {
-                continue;
-            }
-            events.push(event(timestamp, &server, &unc_path, username, src_hostname, &dat_path_str, true));
-        }
-    }
-
-    Ok(events)
+/// The outcome of walking down to the MountPoints2 key.
+enum Reach {
+    /// The key was reached.
+    Found(dirtyhive::Key),
+    /// A component is genuinely absent (the account has no such key): a real 0.
+    Absent,
+    /// nt_hive2 could not read a subkey list on the path (a corrupt/unreadable
+    /// cell): the key may be there but is unreachable until the hive is repaired.
+    Blocked,
 }
 
-/// Convert Windows FILETIME (100ns intervals since 1601-01-01) to ISO 8601 string
-fn filetime_to_iso(filetime: u64) -> String {
-    if filetime == 0 {
-        return String::new();
+/// Descend a key tree by name, component by component (case-insensitive).
+/// In debug mode it says where it stopped and why.
+fn descend(hive: &mut Hive, from: dirtyhive::Key, parts: &[&str]) -> Reach {
+    let mut current = from;
+    for part in parts {
+        let here = if current.path.is_empty() { "<root>".to_string() } else { current.path.clone() };
+        let children = match hive.subkeys(&current) {
+            Ok(c) => c,
+            Err(e) => {
+                if crate::parse::is_debug_mode() {
+                    eprintln!("[DEBUG] MountPoints2:   cannot read children of '{here}' ({e}); MountPoints2 unreachable without repair");
+                }
+                return Reach::Blocked;
+            }
+        };
+        match children.into_iter().find(|k| k.name.eq_ignore_ascii_case(part)) {
+            Some(k) => current = k,
+            None => {
+                if crate::parse::is_debug_mode() {
+                    eprintln!("[DEBUG] MountPoints2:   '{part}' not present under '{here}' (no such key)");
+                }
+                return Reach::Absent;
+            }
+        }
     }
-    const FILETIME_UNIX_DIFF: u64 = 11_644_473_600;
-    const HUNDRED_NS_PER_SEC: u64 = 10_000_000;
+    Reach::Found(current)
+}
 
-    let secs_since_1601 = filetime / HUNDRED_NS_PER_SEC;
-    if secs_since_1601 < FILETIME_UNIX_DIFF {
-        return String::new();
+/// Read the live and deleted MountPoints2 shares of an already-opened hive.
+/// Returns the events and whether nt_hive2 was blocked by an unreadable cell on
+/// the way to (or inside) MountPoints2 — the signal the caller uses to repair.
+fn collect_shares(hive: &mut Hive, username: &str, src_hostname: &str, dat_path_str: &str) -> (Vec<LogData>, bool) {
+    let mut events = Vec::new();
+    let mut blocked = false;
+
+    // Live keys
+    match hive.root() {
+        Ok(root) => match descend(hive, root, &MOUNTPOINTS2_PATH) {
+            Reach::Found(mp2) => match hive.subkeys(&mp2) {
+                Ok(subkeys) => {
+                    for sub in subkeys {
+                        let Some((unc_path, server)) = share_of(&sub.name) else { continue };
+                        let timestamp = sub.last_written.format(TS_FORMAT).to_string();
+                        events.push(event(timestamp, &server, &unc_path, username, src_hostname, dat_path_str, false));
+                    }
+                }
+                Err(_) => blocked = true,
+            },
+            Reach::Absent => {}
+            Reach::Blocked => blocked = true,
+        },
+        Err(_) => blocked = true,
     }
 
-    let unix_secs = secs_since_1601 - FILETIME_UNIX_DIFF;
-    match chrono::DateTime::from_timestamp(unix_secs as i64, 0) {
-        Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
-        None => String::new(),
+    // Deleted ##SERVER#SHARE keys still in the free cells of the hive. dirtyhive
+    // rebuilds each deleted key's path through its parent chain; a key whose
+    // parent is MountPoints2 is the one that matters.
+    for entry in hive.deleted() {
+        let Deleted::Key(dk) = entry else { continue };
+        let parent = dk.path.rsplit_once('\\').map(|(p, _)| p).unwrap_or("");
+        if !parent.to_ascii_lowercase().ends_with("mountpoints2") {
+            continue;
+        }
+        let Some((unc_path, server)) = share_of(&dk.name) else { continue };
+        let Some(ts) = dk.last_written else { continue };
+        events.push(event(ts.format(TS_FORMAT).to_string(), &server, &unc_path, username, src_hostname, dat_path_str, true));
     }
+
+    (events, blocked)
+}
+
+/// Parse a single NTUSER.DAT and extract MountPoints2 remote share entries, live and deleted.
+///
+/// When nt_hive2 cannot read a subkey list on the way to MountPoints2 (a damaged
+/// hive — a cell whose signature is gone, a list pointing out of the file), the
+/// replayed bytes are repaired in memory (crate::hive_repair, ported from
+/// faramir): the readable cells are kept, the unreadable ones dropped from their
+/// parents' lists, and orphaned keys put back by the parent they name. The
+/// repaired copy is re-opened and read again, so MountPoints2 is recovered
+/// whenever it sits in a cell that reads — matching what faramir recovers.
+fn parse_single_ntuser(path: &Path, username: &str, src_hostname: &str) -> Result<Vec<LogData>, String> {
+    let label = path.display().to_string();
+    // Logs sit beside the hive (`<user>_NTUSER.DAT.LOG1` / `.LOG2`); dirtyhive
+    // finds and replays them, and recovers deleted cells (the default).
+    let opts = OpenOptions::new().search_root(path.parent().unwrap_or(path).to_path_buf());
+    let mut hive = Hive::open(path, &opts).map_err(|e| format!("{label}: {e}"))?;
+
+    if crate::parse::is_debug_mode() {
+        eprintln!("[DEBUG] MountPoints2: {label}: {}", hive.info().summary());
+    }
+
+    let (events, blocked) = collect_shares(&mut hive, username, src_hostname, &label);
+    if !blocked {
+        return Ok(events);
+    }
+
+    // The hive is damaged: repair the replayed bytes (logs already applied) and
+    // read the recoverable tree. The evidence file is never written.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("NTUSER.DAT").to_string();
+    let raw = hive.bytes().to_vec();
+    drop(hive);
+    let Some((repaired, done)) = crate::hive_repair::repair(raw) else {
+        if crate::parse::is_debug_mode() {
+            eprintln!("[DEBUG] MountPoints2:   repair could not rebuild a readable tree; keeping what was read ({} share(s))", events.len());
+        }
+        return Ok(events);
+    };
+    if crate::parse::is_debug_mode() {
+        eprintln!("[DEBUG] MountPoints2:   repaired damaged hive: {done}");
+    }
+    // Logs are already in `repaired`; do not look for them again.
+    let mut rh = match Hive::from_bytes(repaired, &name, &OpenOptions::new().logs(LogPolicy::None)) {
+        Ok(h) => h,
+        Err(e) => {
+            if crate::parse::is_debug_mode() {
+                eprintln!("[DEBUG] MountPoints2:   repaired hive did not re-open ({e}); keeping what was read");
+            }
+            return Ok(events);
+        }
+    };
+    let (repaired_events, _) = collect_shares(&mut rh, username, src_hostname, &label);
+    // The repaired read supersedes the blocked one (which got at most the free
+    // cells before stopping); keep whichever found more.
+    Ok(if repaired_events.len() >= events.len() { repaired_events } else { events })
 }
 
 /// Recursively collect all *_NTUSER.DAT files from a directory tree
@@ -283,31 +351,12 @@ mod tests {
         assert!(events.iter().any(|e| e.detail.contains("deleted")), "deleted share keys");
     }
 
-    /// Same fixture: the hive bins replayed by blockcarve match the ones nt_hive2's own log
-    /// applier produces from the same `.LOG1` / `.LOG2`.
+    /// A dirty hive whose nt_hive2 traversal panics on a corrupt cell is
+    /// skipped, not fatal: `MASSTIN_MP2_DIRTY=<dir with a known-bad
+    /// _NTUSER.DAT>`. The call returns (possibly empty) without unwinding.
     #[test]
-    fn replay_matches_nt_hive2_on_real_hive() {
-        use nt_hive2::transactionlog::TransactionLog;
-        use nt_hive2::ContainsHive;
-        use std::io::{Read, Seek, SeekFrom};
-
-        let Ok(dir) = std::env::var("MASSTIN_MP2_FIXTURE") else { return };
-        let mut files = Vec::new();
-        collect_ntuser_files(Path::new(&dir), &mut files);
-        let path = files.first().expect("an *_NTUSER.DAT in the fixture");
-        let (ours, _) = open_hive(path).unwrap();
-
-        let file = std::fs::File::open(path).unwrap();
-        let hive = Hive::new(std::io::BufReader::new(file), HiveParseMode::NormalWithBaseBlock).unwrap();
-        let log = |ext: &str| TransactionLog::try_from(std::fs::File::open(format!("{}.{ext}", path.display())).unwrap()).unwrap();
-        let mut theirs = hive.with_transaction_log(log("LOG1")).unwrap().with_transaction_log(log("LOG2")).unwrap().apply_logs();
-        let mut bins = Vec::new();
-        theirs.seek(SeekFrom::Start(0)).unwrap();
-        theirs.read_to_end(&mut bins).unwrap();
-
-        let n = bins.len().min(ours.len() - 4096);
-        assert!(n > 0);
-        assert_eq!(&ours[4096..4096 + n], &bins[..n], "replayed hive bins differ");
-        println!("{n} bytes of hive bins identical");
+    fn a_dirty_hive_does_not_abort_the_run() {
+        let Ok(dir) = std::env::var("MASSTIN_MP2_DIRTY") else { return };
+        let _ = parse_mountpoints(Path::new(&dir), "LAB");
     }
 }
