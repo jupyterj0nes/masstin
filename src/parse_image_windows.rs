@@ -2404,9 +2404,15 @@ fn extract_evtx_from_ntfs_partition<R: Read + Seek>(
         let mut found = false;
         let mut entries = index.entries();
         while let Some(entry) = entries.next(&mut partition_reader) {
-            let entry = entry.map_err(|e| format!("Directory entry error: {}", e))?;
+            // A single corrupt index record (a damaged INDX, signature zeroed) must not
+            // abort the whole path walk: skip the unreadable entry and keep looking for
+            // the component in the index's intact records, as the file-collection loops
+            // below already do (and as an $MFT reader, which never walks the index, does
+            // implicitly). Without this one bad INDX in a large directory like System32
+            // loses every EVTX/UAL behind it.
+            let entry = match entry { Ok(e) => e, Err(_) => continue };
             if let Some(key) = entry.key() {
-                let file_name = key.map_err(|e| format!("Filename error: {}", e))?;
+                let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
                 if name.eq_ignore_ascii_case(component) {
                     let file_ref = entry.file_reference();
@@ -2521,9 +2527,15 @@ fn extract_evtx_from_vss_store<R: Read + Seek>(
         let mut found = false;
         let mut entries = index.entries();
         while let Some(entry) = entries.next(store_reader) {
-            let entry = entry.map_err(|e| format!("Directory entry error: {}", e))?;
+            // A single corrupt index record (a damaged INDX, signature zeroed) must not
+            // abort the whole path walk: skip the unreadable entry and keep looking for
+            // the component in the index's intact records, as the file-collection loops
+            // below already do (and as an $MFT reader, which never walks the index, does
+            // implicitly). Without this one bad INDX in a large directory like System32
+            // loses every EVTX/UAL behind it.
+            let entry = match entry { Ok(e) => e, Err(_) => continue };
             if let Some(key) = entry.key() {
-                let file_name = key.map_err(|e| format!("Filename error: {}", e))?;
+                let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
                 if name.eq_ignore_ascii_case(component) {
                     let file_ref = entry.file_reference();
@@ -2606,9 +2618,15 @@ fn extract_files_from_ntfs_path<R: Read + Seek>(
         let mut found = false;
         let mut entries = index.entries();
         while let Some(entry) = entries.next(&mut partition_reader) {
-            let entry = entry.map_err(|e| format!("Directory entry error: {}", e))?;
+            // A single corrupt index record (a damaged INDX, signature zeroed) must not
+            // abort the whole path walk: skip the unreadable entry and keep looking for
+            // the component in the index's intact records, as the file-collection loops
+            // below already do (and as an $MFT reader, which never walks the index, does
+            // implicitly). Without this one bad INDX in a large directory like System32
+            // loses every EVTX/UAL behind it.
+            let entry = match entry { Ok(e) => e, Err(_) => continue };
             if let Some(key) = entry.key() {
-                let file_name = key.map_err(|e| format!("Filename error: {}", e))?;
+                let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
                 if name.eq_ignore_ascii_case(component) {
                     current_dir = entry.file_reference().to_file(&ntfs, &mut partition_reader)
@@ -2696,9 +2714,15 @@ fn extract_all_files_from_ntfs_path<R: Read + Seek>(
         let mut found = false;
         let mut entries = index.entries();
         while let Some(entry) = entries.next(&mut partition_reader) {
-            let entry = entry.map_err(|e| format!("Directory entry error: {}", e))?;
+            // A single corrupt index record (a damaged INDX, signature zeroed) must not
+            // abort the whole path walk: skip the unreadable entry and keep looking for
+            // the component in the index's intact records, as the file-collection loops
+            // below already do (and as an $MFT reader, which never walks the index, does
+            // implicitly). Without this one bad INDX in a large directory like System32
+            // loses every EVTX/UAL behind it.
+            let entry = match entry { Ok(e) => e, Err(_) => continue };
             if let Some(key) = entry.key() {
-                let file_name = key.map_err(|e| format!("Filename error: {}", e))?;
+                let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
                 if name.eq_ignore_ascii_case(component) {
                     current_dir = entry.file_reference().to_file(&ntfs, &mut partition_reader)
