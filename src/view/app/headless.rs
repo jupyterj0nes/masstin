@@ -746,6 +746,140 @@ mod family_tests {
         assert!(MEMORY_PER_BYTE >= 761.0 / 227.0);
     }
 
+    /// A lab to look at: forty hosts, two accounts that move, a hunt's
+    /// findings, a few marks.
+    fn lab() -> Vec<String> {
+        let mut rows = Vec::new();
+        for k in 0..640u32 {
+            let (day, hour) = (1 + (k / 24) % 28, k % 24);
+            let src = if k % 9 == 0 { format!("WS{:02}", k % 12 + 1) } else { format!("WS{:02}", k % 5 + 1) };
+            let dst = if k % 13 == 0 { "DC01".to_string() } else if k % 7 == 0 { "FILESRV01".to_string() } else { format!("SRV{:02}", k % 22 + 1) };
+            let user = match k % 11 {
+                0 => "svc_backup",
+                1 | 2 => "alice",
+                3 => "administrator",
+                _ => "bob",
+            };
+            let (event, detail) = if k % 17 == 0 { ("FAILED_LOGON", "bad password (0xC000006A)") } else if k % 23 == 0 { ("SUCCESSFUL_LOGON", "RemoteInteractive from 10.20.30.44, session 3, client build 19045, redirected drive C: and the clipboard") } else { ("SUCCESSFUL_LOGON", "") };
+            let tail = match k % 61 {
+                0 => "significant,91,new destination for the account; outside its hours; first admin logon on this host,confirmed,lateral movement: ticket 4521",
+                7 => "significant,78,new origin for the destination,suspicious,ask the owner of WS03",
+                19 => "candidate,52,rare pair of hosts,,",
+                33 => "candidate,44,outside its hours,benign,backup window",
+                _ => ",,,,",
+            };
+            rows.push(row(day, hour, &src, &dst, user, event, detail, tail));
+        }
+        rows
+    }
+
+    /// Every view of the window, at three sizes, as PNGs in the folder
+    /// `MASSTIN_VIEW_TEST_SHOTS` names:
+    /// `MASSTIN_VIEW_TEST_SHOTS=/tmp/shots cargo test --lib -- --ignored pictures_of_every_view`.
+    #[test]
+    #[ignore]
+    fn pictures_of_every_view() {
+        if std::env::var_os("MASSTIN_VIEW_TEST_SHOTS").is_none() {
+            return;
+        }
+        let only = std::env::var("MASSTIN_VIEW_TEST_SIZES").unwrap_or_default();
+        for (w, h) in [(1280.0, 720.0), (1500.0, 940.0), (3840.0, 2160.0)] {
+            let name = format!("look-{}x{}", w as u32, h as u32);
+            if !only.is_empty() && !only.split(',').any(|s| name.ends_with(s.trim())) {
+                continue;
+            }
+            let dir = scratch(&name);
+            let csv = write_csv(&dir, "WS01.csv", &lab(), "\n");
+            let mut rig = Rig::open_file(&name, &csv);
+            rig.resize(w, h);
+            rig.v.enter_light_mode("pictures");
+            // (a frame of a debug build drawn in memory is slow: the safeguard is not what is looked at)
+            rig.v.keep_as_asked = true;
+            rig.v.status = "640 rows: 212 edges between 36 hosts, 4 accounts".into();
+            rig.frames(180);
+            rig.shot("graph");
+            rig.v.selected = Some(Sel::Node(0));
+            rig.frames(3);
+            rig.shot("graph-host");
+            rig.v.selected = Some(Sel::Edge(0));
+            rig.v.load_rows(0);
+            rig.frames(3);
+            rig.shot("graph-connection");
+            rig.v.selected = None;
+            rig.v.show_table = true;
+            rig.frames(4);
+            rig.shot("timeline");
+            rig.click_row(1);
+            rig.frames(3);
+            rig.shot("timeline-row");
+            rig.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+            rig.v.add_table_filter(table::RowFilter::parse_strict("-event_type:failed").unwrap());
+            rig.frames(4);
+            rig.shot("timeline-filters");
+            rig.v.table_filters.clear();
+            rig.v.table_scope_gen += 1;
+            rig.v.row_panel = None;
+            rig.v.table_sel = None;
+            rig.v.show_table = false;
+            for (what, on) in [("story", 0usize), ("hunt", 1), ("help", 2), ("about", 3), ("style", 4), ("paths", 5), ("questions", 6), ("ingest", 7)] {
+                match on {
+                    0 => rig.v.show_story = true,
+                    1 => rig.v.show_hunt = true,
+                    2 => rig.v.show_help = true,
+                    3 => rig.v.show_about = true,
+                    4 => rig.v.show_rules = true,
+                    5 => rig.v.show_paths = true,
+                    6 => rig.v.show_questions = true,
+                    _ => rig.v.ingest.open = true,
+                }
+                rig.frames(4);
+                rig.shot(what);
+                rig.v.show_story = false;
+                rig.v.show_hunt = false;
+                rig.v.show_help = false;
+                rig.v.show_about = false;
+                rig.v.show_rules = false;
+                rig.v.show_paths = false;
+                rig.v.show_questions = false;
+                rig.v.ingest.open = false;
+                rig.frames(2);
+            }
+            // nothing open: the welcome
+            let opts = crate::view::Options { files: Vec::new(), alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion: false };
+            let mut rig = Rig::open_with(&format!("{}-welcome", name), &csv, opts);
+            rig.resize(w, h);
+            rig.v.enter_light_mode("pictures");
+            rig.v.status.clear();
+            rig.frames(6);
+            rig.shot("welcome");
+        }
+    }
+
+    #[test]
+    fn nothing_is_drawn_over_anything_on_the_welcome_and_a_connection_keeps_the_panel() {
+        // the welcome on a low window, with a recent timeline: the line at
+        // the foot is not drawn over the list
+        let dir = scratch("look-welcome");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        drop(Rig::open_file("look-welcome", &csv));
+        let opts = crate::view::Options { files: Vec::new(), alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion: false };
+        let mut rig = Rig::open_with("look-welcome", &csv, opts);
+        rig.frames(4);
+        assert!(rig.sees("no timeline open"), "the status line gives no figures of nothing");
+        assert!(!rig.texts.iter().any(|t| t.contains("1970-01-01")), "{:?}", rig.texts.iter().filter(|t| t.contains("1970")).collect::<Vec<_>>());
+        // picking a connection does not make the panel wider than picking a host
+        let mut rig = Rig::open_file("look-panel", &write_csv(&scratch("look-panel"), "WS01.csv", &lab(), "\n"));
+        rig.v.enter_light_mode("test");
+        rig.frames(30);
+        rig.v.selected = Some(Sel::Node(0));
+        rig.frames(4);
+        let with_host = rig.v.canvas_rect.width();
+        rig.v.selected = Some(Sel::Edge(0));
+        rig.v.load_rows(0);
+        rig.frames(4);
+        assert!((rig.v.canvas_rect.width() - with_host).abs() < 1.0, "the graph kept its room: {} with a host, {} with a connection", with_host, rig.v.canvas_rect.width());
+    }
+
     /// The measurements of a large timeline, on demand: `MASSTIN_BENCH_CSV`
     /// names it. Run alone, in a release build:
     /// `cargo test --release --lib -- --ignored --nocapture measure_a_large_timeline`.

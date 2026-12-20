@@ -1293,7 +1293,10 @@ impl Viewer {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("{:.0} %", self.zoom * 100.0)).color(theme::DIM).size(12.0));
                 self.safeguard_chip(ui);
-                ui.label(egui::RichText::new(format!("{} rows · {} edges · {} hosts · {} accounts · {} → {}", self.store.rows_total, self.store.edges.len(), self.store.hosts.len(), self.store.users.len(), &fmt_time(self.store.t_min)[..10], &fmt_time(self.store.t_max)[..10])).color(theme::DIM).size(12.0));
+                // (with nothing open there are no figures to give: it read
+                // "0 rows · … · 1970-01-01 → 1970-01-01")
+                let figures = if self.store.files.is_empty() { "no timeline open".to_string() } else { format!("{} rows · {} edges · {} hosts · {} accounts · {} → {}", self.store.rows_total, self.store.edges.len(), self.store.hosts.len(), self.store.users.len(), &fmt_time(self.store.t_min)[..10], &fmt_time(self.store.t_max)[..10]) };
+                ui.label(egui::RichText::new(figures).color(theme::DIM).size(12.0));
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let failed = crate::view::codes::of(&self.status).is_some();

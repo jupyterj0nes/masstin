@@ -2519,7 +2519,9 @@ impl Viewer {
             ui.add_space(6.0);
         }
         if let Some((_, rows, total)) = &self.rows {
-            ui.horizontal(|ui| {
+            // wrapped: on one line it was wider than the panel and pushed
+            // the panel 90 points into the graph when a connection was picked
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("ROWS {}", if *total > rows.len() { format!("(first {} of {})", rows.len(), total) } else { total.to_string() })).small().color(MUTED));
                 ui.label(egui::RichText::new("· click a row's time to read it whole").small().color(theme::DIM));
                 if rows.len() > 1 {

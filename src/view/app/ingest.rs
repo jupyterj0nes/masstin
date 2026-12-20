@@ -1211,8 +1211,13 @@ impl Viewer {
         });
         y = zone.bottom() + 22.0;
         // recent timelines
-        let recent: Vec<String> = self.recent.iter().filter(|f| Path::new(f).is_file()).take(6).cloned().collect();
+        // as many as fit over the line at the foot (one at least): on a low
+        // window the sixth was drawn under that line, one text over the other
+        let fit = ((canvas.bottom() - 34.0 - (y + 18.0)) / 40.0).floor().clamp(1.0, 6.0) as usize;
+        let recent: Vec<String> = self.recent.iter().filter(|f| Path::new(f).is_file()).take(fit).cloned().collect();
+        let mut content_bottom = y;
         if !recent.is_empty() {
+            content_bottom = y + 18.0 + (recent.len() as f32) * 40.0 + 4.0;
             painter.text(Pos2::new(canvas.center().x - w / 2.0, y), Align2::LEFT_TOP, "RECENT", FontId::proportional(10.5), theme::MUTED);
             y += 18.0;
             let list = Rect::from_min_size(Pos2::new(canvas.center().x - w / 2.0, y), Vec2::new(w, (recent.len() as f32) * 40.0 + 4.0));
@@ -1244,7 +1249,10 @@ impl Viewer {
                 }
             }
         }
-        painter.text(Pos2::new(canvas.center().x, canvas.bottom() - 14.0), Align2::CENTER_BOTTOM, "Evidence › Open timeline… and Ingest evidence… do the same from the menu", FontId::proportional(11.0), theme::DIM);
+        // the line at the foot, when what is above leaves it room
+        if content_bottom + 6.0 <= canvas.bottom() - 28.0 {
+            painter.text(Pos2::new(canvas.center().x, canvas.bottom() - 14.0), Align2::CENTER_BOTTOM, "Evidence › Open timeline… and Ingest evidence… do the same from the menu", FontId::proportional(11.0), theme::DIM);
+        }
         if open_pick {
             self.open_timelines(false);
         }
