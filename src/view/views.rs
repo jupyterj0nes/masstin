@@ -6,7 +6,7 @@
 //! an ordered list of rules (`condition -> look`) that override the rest,
 //! first match wins. Built-in views cover the usual questions; the
 //! analyst's own are saved next to the timeline in
-//! `<timeline>.views.json`, together with the last style used.
+//! the one file of the timeline or in the case (key `views`, see `case`), together with the last style used.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -383,94 +383,22 @@ pub struct ViewsFile {
 }
 
 impl ViewsFile {
-    /// `timeline.csv` -> `timeline.views.json`, next to the first timeline.
+    /// `timeline.csv` -> `timeline.views.json`, next to the first timeline:
+    /// where older versions kept the views of a timeline without a masstin
+    /// file. Read once and taken into the one file (`case::of_timeline`);
+    /// never written now.
     pub fn path_for(first_csv: &str) -> PathBuf {
         let p = Path::new(first_csv);
         let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
         p.with_file_name(format!("{}.views.json", stem))
     }
-
-    pub fn load(path: &Path) -> ViewsFile {
-        read_side_file(path).and_then(|s| parsed_or_set_aside(path, &s)).unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        write_whole(path, &text)
-    }
 }
 
-/// The text of a side file (views, story, notes), when it is there.
-pub(crate) fn read_side_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
-
-/// A side file read as what it should be. One that is there and cannot be
-/// read as that (cut by a crash, edited by hand into something else) is
-/// set aside as `<name>.unreadable` before anything is written in its
-/// place: it used to be taken for empty and then overwritten, and the
-/// analyst's saved views, story or notes were gone.
-pub(crate) fn parsed_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Option<T> {
-    match serde_json::from_str::<T>(text) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            if !text.trim().is_empty() {
-                let mut aside = path.as_os_str().to_owned();
-                aside.push(".unreadable");
-                let _ = std::fs::copy(path, std::path::PathBuf::from(&aside));
-                eprintln!("masstin: {} could not be read ({}); kept as {} and a new one started", path.display(), e, std::path::Path::new(&aside).display());
-            }
-            None
-        }
-    }
-}
-
-/// Write a side file whole or not at all: beside it first, then in its
-/// place. Written straight over the file, a crash or a full disk in the
-/// middle left half a file where the views, the story or the notes were.
+/// Write a file whole or not at all: beside it first, under a name of its
+/// own, then in its place. Written straight over the file, a crash or a
+/// full disk in the middle left half a file.
 pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".masstin-tmp-{}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-#[cfg(test)]
-mod side_file_tests {
-    use super::*;
-
-    #[test]
-    fn a_side_file_that_cannot_be_read_is_kept_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("masstin_side_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("case.views.json");
-        // a views file cut in the middle
-        std::fs::write(&p, "{\"views\": [{\"name\": \"my filter\", ").unwrap();
-        let v = ViewsFile::load(&p);
-        assert!(v.views.is_empty());
-        let aside = dir.join("case.views.json.unreadable");
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{\"views\": [{\"name\": \"my filter\", ");
-        // saving the (empty) views does not touch the copy, and leaves no temp file
-        v.save(&p).unwrap();
-        assert!(aside.is_file());
-        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert!(left.iter().all(|n| !n.contains("masstin-tmp")), "{:?}", left);
-        assert!(serde_json::from_str::<ViewsFile>(&std::fs::read_to_string(&p).unwrap()).is_ok());
-        // a file that is not there, or empty, is just empty
-        assert!(ViewsFile::load(&dir.join("none.views.json")).views.is_empty());
-        std::fs::write(dir.join("empty.views.json"), "").unwrap();
-        assert!(ViewsFile::load(&dir.join("empty.views.json")).views.is_empty());
-        assert!(!dir.join("empty.views.json.unreadable").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    crate::timeline_file::write_whole(path, text)
 }
 
 /// The views every timeline starts with.
@@ -588,14 +516,11 @@ mod tests {
         sv.style.rules.push(Rule { field: Field::User, pattern: "adm*".into(), color: Some([1, 2, 3]), glow: true, ..Default::default() });
         f.views.push(sv.clone());
         f.last_style = Some(sv.style.clone());
-        let p = std::env::temp_dir().join(format!("masstin-views-{}.json", std::process::id()));
-        f.save(&p).unwrap();
-        let back = ViewsFile::load(&p);
+        let back: ViewsFile = serde_json::from_str(&serde_json::to_string_pretty(&f).unwrap()).unwrap();
         assert_eq!(back.views.len(), 1);
         assert_eq!(back.views[0].filter.logon_type, "10");
         assert_eq!(back.views[0].style.rules[0].pattern, "adm*");
         assert!(back.last_style.unwrap().rules[0].glow);
         assert_eq!(ViewsFile::path_for("D:/x/timeline.csv").file_name().unwrap().to_string_lossy(), "timeline.views.json");
-        let _ = std::fs::remove_file(p);
     }
 }

@@ -1605,6 +1605,7 @@ impl Viewer {
                 self.row_drafts.remove(&row);
                 self.table_raw_cache.remove(&row);
                 // the connection it is drawn in counts its verdicts again
+                self.keep_edge_draft();
                 self.rows = None;
                 self.ensure_row_edge_map();
                 if let Ok(k) = self.graph_edge_of_row(row) {
@@ -1826,7 +1827,12 @@ impl Viewer {
             self.stale = true;
             self.status = crate::view::codes::msg(crate::view::codes::STALE, "The timeline changed on disk since it was read: read it again before marking");
         }
-        ctx.request_repaint_after(every);
+        // looked at again in two seconds while the window is the one in use;
+        // a window left behind another asks for nothing, and looks again on
+        // the first frame it draws when it is back
+        if ctx.input(|i| i.focused) {
+            ctx.request_repaint_after(every);
+        }
     }
 
     /// The bar that says the timeline changed on disk, with the way out.
@@ -1859,6 +1865,7 @@ impl Viewer {
         self.table_raw_cache.clear();
         self.table_raw_key.1 = usize::MAX;
         self.table_fit = None;
+        self.keep_edge_draft();
         self.rows = None;
         self.row_edge_map = None;
         self.edge_row_open = None;
@@ -2650,7 +2657,7 @@ mod row_tests {
         let csv = dir.join("timeline.csv");
         std::fs::write(&csv, format!("{}\n{}\n", crate::csv_out::HEADER, twelve().join("\n"))).unwrap();
         let files = vec![csv.to_string_lossy().to_string()];
-        let opts = |filters: &[&str], select: Option<&str>| crate::view::Options { files: files.clone(), alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: filters.iter().map(|s| s.to_string()).collect(), select: select.map(str::to_string) };
+        let opts = |filters: &[&str], select: Option<&str>| crate::view::Options { files: files.clone(), alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: filters.iter().map(|s| s.to_string()).collect(), select: select.map(str::to_string), motion: false };
         let mut rig = Rig::open_with("select", &csv, opts(&["+target_user_name:alice"], Some("5")));
         assert!(rig.v.show_table && rig.v.show_inspector);
         assert_eq!(rig.v.table_sel, Some((0, 3)));

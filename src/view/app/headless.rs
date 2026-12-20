@@ -63,6 +63,10 @@ pub(super) struct Rig {
     last: Option<Vec<egui::ClippedPrimitive>>,
     shots: usize,
     name: String,
+    /// whether the window is the one in front (it is, unless a test says not)
+    pub focused: bool,
+    /// when the last frame asked to be drawn again: None, never by itself
+    pub repaint_after: Option<std::time::Duration>,
 }
 
 impl Rig {
@@ -84,17 +88,22 @@ impl Rig {
     /// The window on a timeline that is already written.
     pub fn open_file(name: &str, csv: &std::path::Path) -> Rig {
         let files = vec![csv.to_string_lossy().to_string()];
-        Rig::open_with(name, csv, crate::view::Options { files, alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None })
+        Rig::open_with(name, csv, crate::view::Options { files, alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion: false })
     }
 
     /// The window on a timeline, opened with these options of the command line.
     pub fn open_with(name: &str, csv: &std::path::Path, opts: crate::view::Options) -> Rig {
+        Rig::open_drawn_by(name, csv, opts, "headless")
+    }
+
+    /// The same, saying what draws the window (`software · …` is the CPU).
+    pub fn open_drawn_by(name: &str, csv: &std::path::Path, opts: crate::view::Options, renderer: &str) -> Rig {
         own_settings();
         let store = Store::load(&opts.files, 0.05).unwrap();
         let ctx = egui::Context::default();
-        let v = Viewer::create(&ctx, "headless".to_string(), store, opts);
+        let v = Viewer::create(&ctx, renderer.to_string(), store, opts);
         let render = std::env::var_os("MASSTIN_VIEW_TEST_SHOTS").map(|d| (softwin::soft::EguiSoftwareRender::new(softwin::soft::ColorFieldOrder::Rgba), std::path::PathBuf::from(d)));
-        let mut rig = Rig { ctx, v, csv: csv.to_path_buf(), size: egui::vec2(1280.0, 720.0), time: 0.0, pointer: egui::pos2(-10.0, -10.0), held: Modifiers::NONE, widgets: Vec::new(), texts: Vec::new(), render, last: None, shots: 0, name: name.to_string() };
+        let mut rig = Rig { ctx, v, csv: csv.to_path_buf(), size: egui::vec2(1280.0, 720.0), time: 0.0, pointer: egui::pos2(-10.0, -10.0), held: Modifiers::NONE, widgets: Vec::new(), texts: Vec::new(), render, last: None, shots: 0, name: name.to_string(), focused: true, repaint_after: None };
         // the first frames lay the panels out
         rig.frames(3);
         rig
@@ -120,7 +129,7 @@ impl Rig {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size));
         raw.time = Some(self.time);
-        raw.focused = true;
+        raw.focused = self.focused;
         // the keys held are told when they change, as a window tells them
         let mut events = events;
         if modifiers != self.held {
@@ -136,7 +145,9 @@ impl Rig {
         }
         // where every widget that takes clicks was drawn
         self.widgets = self.ctx.viewport(|vp| vp.this_pass.widgets.get_layer(egui::LayerId::background()).filter(|w| w.sense.senses_click()).map(|w| w.rect).collect());
-        let again = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+        let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+        self.repaint_after = delay.filter(|d| *d < std::time::Duration::from_secs(3600));
+        let again = delay.is_some_and(|d| d.is_zero());
         match self.render.as_mut() {
             Some((r, _)) => {
                 let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
@@ -250,5 +261,389 @@ impl Rig {
             let path = dir.join(format!("{}-{:02}-{}.png", self.name, self.shots, what));
             let _ = img.save(&path);
         }
+    }
+}
+
+/// What every window of the family holds to: one file of what is kept, a
+/// window that does not draw when nothing changes, a frame that costs the
+/// rows in sight.
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+    use crate::view::notes::NoteTarget;
+
+    /// Eight rows: WS01 to SRV01..SRV08, alice and bob by turns.
+    fn eight() -> Vec<String> {
+        (0..8u32).map(|k| row(k + 1, 10, "WS01", &format!("SRV{:02}", k + 1), if k % 2 == 0 { "alice" } else { "bob" }, "SUCCESSFUL_LOGON", "", ",,,,")).collect()
+    }
+
+    fn write_csv(dir: &std::path::Path, name: &str, rows: &[String], eol: &str) -> std::path::PathBuf {
+        let csv = dir.join(name);
+        let mut text = String::from(crate::csv_out::HEADER);
+        text.push_str(eol);
+        for r in rows {
+            text.push_str(r);
+            text.push_str(eol);
+        }
+        std::fs::write(&csv, text).unwrap();
+        csv
+    }
+
+    fn listed(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// Open, filter, mark a row, change nothing else, close.
+    fn a_session(rig: &mut Rig) {
+        rig.v.show_table = true;
+        rig.frames(3);
+        rig.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+        rig.frames(2);
+        rig.click_row(2);
+        rig.v.row_panel.as_mut().expect("the row's panel").pending = Some(2);
+        rig.v.write_row_mark();
+        rig.frames(2);
+        // what every change of style, of view, of story and of notes ends in
+        rig.v.persist();
+        rig.v.save_story();
+        rig.v.save_notes().unwrap();
+    }
+
+    #[test]
+    fn a_session_leaves_the_timeline_and_at_most_one_file() {
+        let dir = scratch("one-file-session");
+        let csv = write_csv(&dir, "WS01.masstin.csv", &eight(), "\n");
+        let mut rig = Rig::open_file("one-file-session", &csv);
+        a_session(&mut rig);
+        assert!(std::fs::read_to_string(&csv).unwrap().contains(",confirmed,"), "the mark is a cell of the CSV");
+        assert_eq!(listed(&dir), ["WS01.masstin.csv"], "a filter and a mark are nothing to keep in a file: none was made");
+        // something to keep: a note on the case, a saved view, a title for the story
+        rig.v.notes.add(NoteTarget::Free, "start here");
+        rig.v.save_notes().unwrap();
+        assert_eq!(listed(&dir), ["WS01.masstin", "WS01.masstin.csv"], "one file, and not WS01.masstin.masstin");
+        rig.v.saved.push(crate::view::views::SavedView { name: "mine".into(), filter: rig.v.draft.clone(), style: rig.v.style_to_save(), places: Vec::new() });
+        rig.v.persist();
+        rig.v.story.title = "the intrusion".into();
+        rig.v.save_story();
+        rig.frames(2);
+        drop(rig);
+        assert_eq!(listed(&dir).len(), 2, "{:?}", listed(&dir));
+        // opened again: everything is there
+        let rig = Rig::open_file("one-file-session", &csv);
+        assert_eq!((rig.v.notes.notes.len(), rig.v.saved.len(), rig.v.story.title.as_str()), (1, 1, "the intrusion"));
+        assert!(rig.v.status.is_empty() || !rig.v.status.contains("E-VIEW-STATE"), "{}", rig.v.status);
+        drop(rig);
+        assert_eq!(listed(&dir).len(), 2, "opening it again wrote nothing new: {:?}", listed(&dir));
+    }
+
+    #[test]
+    fn with_the_file_of_agentc00pr_the_session_writes_under_its_key_and_makes_no_file() {
+        let dir = scratch("one-file-agent");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let agent = dir.join("WS01.agentc00pr");
+        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/one"}, "caarea": {"views": 3}}"#).unwrap();
+        let before = std::fs::read_to_string(&agent).unwrap();
+        let mut rig = Rig::open_file("one-file-agent", &csv);
+        a_session(&mut rig);
+        assert_eq!(listed(&dir), ["WS01.agentc00pr", "WS01.csv"]);
+        assert_eq!(std::fs::read_to_string(&agent).unwrap(), before, "nothing to keep yet: agentc00pr's file is as it was");
+        rig.v.notes.add(NoteTarget::Host("SRV01".into()), "pivot box");
+        rig.v.save_notes().unwrap();
+        rig.v.story.title = "the intrusion".into();
+        rig.v.save_story();
+        drop(rig);
+        assert_eq!(listed(&dir), ["WS01.agentc00pr", "WS01.csv"], "no .masstin next to it");
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&agent).unwrap()).unwrap();
+        assert_eq!(whole["caarea"]["views"], 3);
+        assert_eq!(whole["agentc00pr"]["case"], "/cases/one");
+        assert_eq!(whole["masstin"]["notes"][0]["text"], "pivot box");
+        assert_eq!(whole["masstin"]["story"]["title"], "the intrusion");
+        let rig = Rig::open_file("one-file-agent", &csv);
+        assert_eq!((rig.v.notes.notes.len(), rig.v.story.title.as_str()), (1, "the intrusion"));
+    }
+
+    #[test]
+    fn the_window_takes_the_side_files_of_older_versions_into_the_one_file() {
+        let dir = scratch("one-file-sides");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let c = csv.to_string_lossy().to_string();
+        std::fs::write(crate::view::notes::Notes::path_for(&c), r#"{"notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}"#).unwrap();
+        std::fs::write(crate::view::present::Story::path_for(&c), serde_json::to_string(&Story { title: "old story".into(), ..Default::default() }).unwrap()).unwrap();
+        std::fs::write(ViewsFile::path_for(&c), r#"{"views": [], "subnets": [["10.0.0.0/24", "servers"]]}"#).unwrap();
+        let rig = Rig::open_file("one-file-sides", &csv);
+        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
+        assert_eq!((rig.v.notes.notes[0].text.as_str(), rig.v.story.title.as_str(), rig.v.subnet_defs.len()), ("from before", "old story", 1));
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_is_said_and_never_written_over() {
+        let dir = scratch("one-file-corrupt");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let own = dir.join("WS01.masstin");
+        std::fs::write(&own, "{\"notes\": [{\"text\": ").unwrap();
+        let mut rig = Rig::open_file("one-file-corrupt", &csv);
+        assert!(rig.v.status.starts_with("[E-VIEW-STATE-CORRUPT] "), "{}", rig.v.status);
+        // the window works on, with what it keeps in memory
+        rig.v.notes.add(NoteTarget::Free, "kept in memory");
+        let e = rig.v.save_notes().unwrap_err().to_string();
+        assert!(e.contains("E-VIEW-STATE-CORRUPT"), "{e}");
+        rig.v.persist();
+        rig.frames(2);
+        assert!(rig.v.status.contains("E-VIEW-STATE-CORRUPT"), "{}", rig.v.status);
+        assert_eq!(rig.v.notes.notes.len(), 1);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "{\"notes\": [{\"text\": ");
+        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"], "no copy of it, no temp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_keeps_the_session_in_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("one-file-readonly");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let mut rig = Rig::open_file("one-file-readonly", &csv);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        rig.v.notes.add(NoteTarget::Free, "kept in memory");
+        let r = rig.v.save_notes();
+        rig.v.persist();
+        rig.frames(2);
+        let after = listed(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(e) = r {
+            assert!(e.to_string().starts_with("[E-VIEW-STATE-WRITE] "), "{e}");
+            assert!(rig.v.status.starts_with("[E-VIEW-STATE-WRITE] "), "said once in the status line: {}", rig.v.status);
+            assert_eq!(after, ["WS01.csv"]);
+            // the folder can be written again: the next save makes the file
+            rig.v.save_notes().unwrap();
+            assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
+        }
+    }
+
+    #[test]
+    fn a_case_saved_by_name_and_the_file_of_the_timeline_are_two_things() {
+        let dir = scratch("one-file-named");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let c = csv.to_string_lossy().to_string();
+        // the hunt's record, in the timeline's own file
+        crate::timeline_file::set(&c, "hunt", serde_json::json!({"masstin_hunt": 1, "alpha": 0.05})).unwrap();
+        let mut rig = Rig::open_file("one-file-named", &csv);
+        assert!(rig.v.named_case().is_none());
+        // Save as a case…, somewhere else
+        let named = dir.join("cases").join("incident.masstin");
+        rig.v.notes.add(NoteTarget::Free, "in the case");
+        rig.v.write_case(&named).unwrap();
+        rig.v.case = Some(named.clone());
+        rig.v.case_named = true;
+        rig.v.mark_kept();
+        rig.v.story.title = "only in the case".into();
+        rig.v.save_story();
+        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin", "cases"]);
+        let own: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("WS01.masstin")).unwrap()).unwrap();
+        assert_eq!(own["hunt"]["alpha"].as_f64(), Some(0.05));
+        assert!(own.get("story").is_none() && own.get("notes").is_none(), "while a named case is open nothing goes next to the timeline");
+        let case = CaseFile::load(&named).unwrap();
+        assert_eq!((case.story.title.as_str(), case.notes.len()), ("only in the case", 1));
+    }
+
+    #[test]
+    fn an_idle_window_asks_for_no_frame() {
+        let dir = scratch("idle");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        for table in [false, true] {
+            let mut rig = Rig::open_file("idle", &csv);
+            rig.v.show_table = table;
+            // drawn by the CPU: the light mode
+            rig.v.enter_light_mode("test");
+            rig.frames(240);
+            let two = std::time::Duration::from_secs(2);
+            // in front and idle: nothing but the look at the files, every two seconds
+            for _ in 0..5 {
+                rig.frame();
+                assert!(rig.repaint_after.map_or(true, |d| d >= two - std::time::Duration::from_millis(100)), "table {table}: asked for a frame in {:?}", rig.repaint_after);
+            }
+            // behind another window: nothing at all
+            rig.focused = false;
+            rig.frames(3);
+            for _ in 0..5 {
+                rig.frame();
+                assert_eq!(rig.repaint_after, None, "table {table}: a window left behind asked for a frame");
+            }
+        }
+    }
+
+    #[test]
+    fn motion_waits_while_another_window_is_in_use() {
+        let dir = scratch("idle-motion");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let mut rig = Rig::open_file("idle-motion", &csv);
+        rig.v.style.motion = true;
+        rig.v.light_checked = true;
+        rig.frames(240);
+        rig.frame();
+        assert!(rig.repaint_after.is_some_and(|d| d <= std::time::Duration::from_millis(50)), "in front, the dust moves: {:?}", rig.repaint_after);
+        rig.focused = false;
+        rig.frames(3);
+        rig.frame();
+        assert_eq!(rig.repaint_after, None, "behind, it waits");
+        rig.focused = true;
+        rig.frames(2);
+        assert!(rig.repaint_after.is_some(), "and goes on when the window is back");
+    }
+
+    #[test]
+    fn drawn_by_the_cpu_nothing_moves_unless_asked() {
+        let dir = scratch("light");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let opts = |motion: bool| crate::view::Options { files: vec![csv.to_string_lossy().to_string()], alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion };
+        let cpu = "software · masstin's CPU rasteriser · NEON";
+        let rig = Rig::open_drawn_by("light", &csv, opts(false), cpu);
+        assert!(rig.v.light_mode && !rig.v.style.motion && !rig.v.style.edge_glow && !rig.v.style.grid && !rig.v.style.vignette);
+        assert!(rig.v.status.contains("light mode: motion and effects off"), "said once: {}", rig.v.status);
+        assert!(still(&rig.ctx), "the wizard's drawings are told");
+        drop(rig);
+        // --motion: the window is left as the analyst has it
+        let rig = Rig::open_drawn_by("light", &csv, opts(true), cpu);
+        assert!(!rig.v.light_mode && rig.v.style.motion, "motion stays on when asked for");
+        assert!(!rig.v.status.contains("light mode"));
+        assert_eq!(listed(&dir), ["WS01.csv"], "the light mode is not something to keep in a file");
+    }
+
+    #[test]
+    fn slow_frames_turn_the_effects_off_once_and_say_it() {
+        let dir = scratch("slow");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let opts = |motion: bool| crate::view::Options { files: vec![csv.to_string_lossy().to_string()], alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion };
+        // frames of 30 ms: the window stays as it is, and stops timing
+        let mut rig = Rig::open_drawn_by("slow", &csv, opts(false), "OpenGL · a GPU");
+        assert!(rig.v.style.motion && !rig.v.light_mode);
+        for _ in 0..200 {
+            rig.v.watch_frame_cost(0.030);
+        }
+        assert!(!rig.v.light_mode && rig.v.light_checked);
+        // frames of 120 ms for a while: effects off, said once
+        let mut rig = Rig::open_drawn_by("slow", &csv, opts(false), "OpenGL · a GPU");
+        let mut said = 0;
+        for _ in 0..400 {
+            let before = rig.v.light_mode;
+            rig.v.watch_frame_cost(0.120);
+            said += usize::from(rig.v.light_mode && !before);
+        }
+        assert_eq!(said, 1);
+        assert!(!rig.v.style.motion && rig.v.status.starts_with("Slow drawing, 120 ms a frame"), "{}", rig.v.status);
+        // a few slow frames are not "for a while"
+        let mut rig = Rig::open_drawn_by("slow", &csv, opts(false), "OpenGL · a GPU");
+        for _ in 0..60 {
+            rig.v.watch_frame_cost(0.120);
+        }
+        assert!(!rig.v.light_mode);
+        // --motion: never by itself
+        let mut rig = Rig::open_drawn_by("slow", &csv, opts(true), "OpenGL · a GPU");
+        for _ in 0..400 {
+            rig.v.watch_frame_cost(0.120);
+        }
+        assert!(!rig.v.light_mode && rig.v.style.motion);
+    }
+
+    /// A frame of the Timeline costs the rows in sight: over 200 times the
+    /// rows it draws the same things, reads the same number of rows from
+    /// the file and takes about the same time.
+    #[test]
+    fn a_frame_over_a_large_table_costs_what_one_over_a_small_one_does() {
+        let rows = |n: u32| -> Vec<String> { (0..n).map(|k| row(1 + (k / 24) % 28, k % 24, "WS01", &format!("SRV{:02}", k % 40), if k % 2 == 0 { "alice" } else { "bob" }, "SUCCESSFUL_LOGON", "", ",,,,")).collect() };
+        let measure = |name: &str, n: u32| -> (usize, usize, f64) {
+            let dir = scratch(name);
+            let csv = write_csv(&dir, "WS01.csv", &rows(n), "\n");
+            let mut rig = Rig::open_file(name, &csv);
+            rig.v.show_table = true;
+            rig.v.enter_light_mode("test");
+            rig.frames(60);
+            let mut times: Vec<f64> = (0..40)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    rig.frame();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (rig.texts.len(), rig.v.table_raw_cache.len(), times[times.len() / 2])
+        };
+        let small = measure("cost-small", 400);
+        let large = measure("cost-large", 80_000);
+        assert!(large.1 <= small.1 + 8, "rows read from the file for a frame: {} over 400 rows, {} over 80 000", small.1, large.1);
+        assert!(large.0 <= small.0 + 12 && small.0 <= large.0 + 12, "texts drawn: {} over 400 rows, {} over 80 000", small.0, large.0);
+        assert!(large.2 <= small.2 * 3.0 + 3.0, "a frame: {:.2} ms over 400 rows, {:.2} ms over 80 000", small.2, large.2);
+    }
+
+    #[test]
+    fn what_is_typed_on_a_connection_is_kept_when_something_else_is_picked() {
+        let dir = scratch("edge-draft");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let mut rig = Rig::open_file("edge-draft", &csv);
+        assert!(rig.v.graph.edges.len() >= 2, "{} connections", rig.v.graph.edges.len());
+        rig.v.selected = Some(Sel::Edge(0));
+        rig.v.load_rows(0);
+        rig.v.notes_draft = "lateral movement, ask the owner".into();
+        rig.v.pending_verdict = Some(1);
+        // another connection is picked before writing
+        rig.v.selected = Some(Sel::Edge(1));
+        rig.v.load_rows(1);
+        assert!(rig.v.status.contains("is not written yet: it is kept"), "{}", rig.v.status);
+        assert_eq!((rig.v.notes_draft.as_str(), rig.v.pending_verdict), ("", None), "the other connection's box is its own");
+        assert!(!std::fs::read_to_string(&csv).unwrap().contains("ask the owner"), "nothing was written by picking");
+        // the view is drawn again (a filter), and the first one picked again: it is back
+        rig.v.requery(false);
+        rig.v.load_rows(0);
+        assert_eq!((rig.v.notes_draft.as_str(), rig.v.pending_verdict), ("lateral movement, ask the owner", Some(1)));
+        assert!(rig.v.mark_msg.contains("is back"), "{}", rig.v.mark_msg);
+        // written: it is in the timeline, and no longer pending
+        rig.v.save_mark(0);
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.matches("suspicious,\"lateral movement, ask the owner\"").count(), 1, "{}", rig.v.mark_msg);
+        rig.v.load_rows(1);
+        assert!(rig.v.edge_drafts.is_empty());
+        rig.v.load_rows(0);
+        assert_eq!(rig.v.notes_draft, "lateral movement, ask the owner", "the note the rows hold now");
+        assert!(!rig.v.mark_msg.contains("is back"));
+    }
+
+    #[test]
+    fn a_mark_keeps_the_line_endings_of_the_timeline() {
+        for (eol, name) in [("\r\n", "crlf"), ("\n", "lf")] {
+            let dir = scratch(&format!("eol-{name}"));
+            let csv = write_csv(&dir, "WS01.csv", &eight(), eol);
+            let before = std::fs::read_to_string(&csv).unwrap();
+            let mut rig = Rig::open_file(&format!("eol-{name}"), &csv);
+            assert_eq!(rig.v.store.mark(&[(0, 2), (0, 5)], 2, "seen, with a comma").unwrap(), 2);
+            let after = std::fs::read_to_string(&csv).unwrap();
+            assert_eq!(after.matches("\r\n").count(), if eol == "\r\n" { 9 } else { 0 }, "{name}");
+            assert_eq!(after.matches('\n').count(), 9, "{name}");
+            // only the two rows changed, and only at their tail
+            let (b, a): (Vec<&str>, Vec<&str>) = (before.split(eol).collect(), after.split(eol).collect());
+            assert_eq!(b.len(), a.len());
+            for k in 0..b.len() {
+                if k == 3 || k == 6 {
+                    assert!(a[k].ends_with(",confirmed,\"seen, with a comma\""), "{}", a[k]);
+                } else {
+                    assert_eq!(a[k], b[k], "{name} line {k}");
+                }
+            }
+            // the rows are where the window thinks they are: a second mark lands on its row
+            assert_eq!(rig.v.store.mark(&[(0, 7)], 3, "").unwrap(), 1);
+            let after = std::fs::read_to_string(&csv).unwrap();
+            assert!(after.split(eol).nth(8).unwrap().ends_with(",benign,"), "{name}: {:?}", after.split(eol).nth(8));
+            assert_eq!(after.matches("\r\n").count(), if eol == "\r\n" { 9 } else { 0 });
+            assert_eq!(rig.v.store.raw_row(0, 2).unwrap()[17], "confirmed", "read back from its place");
+        }
+        // a last line without an end gets the file's
+        let dir = scratch("eol-none");
+        let csv = dir.join("WS01.csv");
+        std::fs::write(&csv, format!("{}\r\n{}\r\n{}", crate::csv_out::HEADER, eight()[0], eight()[1])).unwrap();
+        let mut rig = Rig::open_file("eol-none", &csv);
+        rig.v.store.mark(&[(0, 1)], 1, "").unwrap();
+        let after = std::fs::read_to_string(&csv).unwrap();
+        assert!(after.ends_with(",suspicious,\r\n"), "{:?}", &after[after.len() - 30..]);
+        assert_eq!(after.matches("\r\n").count(), 3);
     }
 }

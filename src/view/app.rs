@@ -221,6 +221,13 @@ pub struct Viewer {
     /// where in the held host the pointer took it, so it does not jump
     drag_grab: V2,
     rows: Option<(usize, Vec<RowDetail>, usize)>,
+    /// the connection `rows` is of, by what does not change when the view is
+    /// drawn again: origin, destination, account, result
+    rows_key: Option<EdgeKey>,
+    /// what was typed on a connection (its note, a verdict chosen) and not
+    /// written when another thing was picked: kept, and put back in the box
+    /// when that connection is picked again
+    edge_drafts: HashMap<EdgeKey, (String, Option<u8>)>,
     notes_draft: String,
     /// the notes the box was opened with: left as they are, each row of a
     /// block keeps its own
@@ -233,6 +240,9 @@ pub struct Viewer {
     /// motion, glow, grid and spotlight off: a software renderer, or frames measured slow
     light_mode: bool,
     light_checked: bool,
+    /// `--motion` / `MASSTIN_VIEW_MOTION`: motion and effects stay on where
+    /// the window would turn them off by itself
+    keep_motion: bool,
     /// seconds and frames sampled while motion was on, to tell a slow renderer
     light_dt: (f32, u32),
     frames_seen: u64,
@@ -263,7 +273,6 @@ pub struct Viewer {
     last_frame: std::time::Instant,
     // style and saved views
     style: Style,
-    views_path: std::path::PathBuf,
     saved: Vec<SavedView>,
     builtin: Vec<SavedView>,
     preset: String,
@@ -287,9 +296,24 @@ pub struct Viewer {
     restore_places: Option<Vec<(String, f32, f32)>>,
     // presentation and recording
     story: Story,
-    story_path: std::path::PathBuf,
-    /// the case file in use: everything kept goes there, nothing next to the timelines
+    /// the one file everything kept goes to (views, style, merged hosts,
+    /// subnets, story, notes): a case the analyst named, or else the first
+    /// timeline's own file (`<name>.agentc00pr` under the `masstin` key when
+    /// agentc00pr's file is there, `<name>.masstin` otherwise), which is
+    /// made only when there is something to keep
     case: Option<std::path::PathBuf>,
+    /// `case` is a case the analyst named (`Save as a case…`, `--case`, a
+    /// `.masstin` opened), not the timeline's own file
+    case_named: bool,
+    /// Some: `case` is there and does not read, so nothing is written to it
+    case_frozen: Option<String>,
+    /// what `case` holds of the window's, as last read or written: a save
+    /// that would write the same is not made, so a window that changed
+    /// nothing leaves no file behind
+    kept: std::cell::RefCell<Option<String>>,
+    /// a save that failed, to be said once in the status line
+    save_said: std::cell::RefCell<Option<String>>,
+    save_failed_with: std::cell::RefCell<String>,
     steps: Vec<Step>,
     step_of_event: Vec<usize>,
     presenting: bool,
@@ -1051,7 +1075,11 @@ impl Viewer {
         }
         self.frames_seen += 1;
         if self.frames_seen == 1 {
-            if std::env::var_os("MASSTIN_VIEW_LIGHT").is_some() {
+            if self.keep_motion {
+                // `--motion`: neither the renderer nor slow frames turn anything off
+                self.light_checked = true;
+                self.keep_as_asked = true;
+            } else if std::env::var_os("MASSTIN_VIEW_LIGHT").is_some() {
                 self.enter_light_mode("Asked for (MASSTIN_VIEW_LIGHT)");
             } else if is_software_renderer(&self.renderer_info) {
                 let why = format!("Drawn by the CPU: {}", self.renderer_info.split(" · ").nth(1).unwrap_or(&self.renderer_info));
@@ -1127,35 +1155,30 @@ impl Viewer {
         if filter.view == View::All && store.edges.len() > 200_000 && filter.from.is_empty() {
             filter.from = fmt_time(store.t_max - 86_400);
         }
-        // with no timeline the side files go under the temp folder, so the
-        // style chosen on the welcome is kept
         let title = super::window_title(&opts.case, &opts.files);
-        let first = opts.files.first().cloned().unwrap_or_else(ingest::scratch_csv);
-        // a case (opened by `run`, so it is there) holds what the side files would
-        let case_path = opts.case.clone().map(std::path::PathBuf::from);
-        let case_file = case_path.as_ref().and_then(|p| CaseFile::load(p).ok());
-        let case_path = case_path.filter(|_| case_file.is_some());
-        if let Some(p) = &case_path {
-            ingest::remember(&[p.to_string_lossy().to_string()]);
+        // a case named (opened by `run`, so it is there), or else the first
+        // timeline's own file; with no timeline, the file of a scratch one
+        // under the temp folder, so the style chosen on the welcome is kept
+        let named = opts.case.clone().map(std::path::PathBuf::from).and_then(|p| CaseFile::load(&p).ok().map(|c| (p, c)));
+        let case_named = named.is_some();
+        let (case_path, case_file, case_frozen, case_said) = match named {
+            Some((p, c)) => (p, c, None, Vec::new()),
+            None => {
+                let of = if opts.files.is_empty() { vec![ingest::scratch_csv()] } else { opts.files.clone() };
+                let own = case::of_timeline(&of).expect("a timeline is named");
+                (own.path, own.case, own.frozen, own.said)
+            }
+        };
+        if case_named {
+            ingest::remember(&[case_path.to_string_lossy().to_string()]);
         } else if !opts.files.is_empty() {
             ingest::remember(&opts.files);
         }
-        let views_path = ViewsFile::path_for(&first);
-        let vf = match &case_file {
-            Some(c) => c.views.clone(),
-            None => ViewsFile::load(&views_path),
-        };
+        let vf = case_file.views.clone();
         let style = vf.last_style.clone().unwrap_or_default();
         let builtin = builtin_views(store.t_max);
-        let story_path = Story::path_for(&first);
-        let story = match &case_file {
-            Some(c) => c.story.clone(),
-            None => Story::load(&story_path),
-        };
-        let notes = match (&case_file, &case_path) {
-            (Some(c), Some(p)) => Notes { path: p.clone(), notes: c.notes.clone() },
-            _ => Notes::load(&Notes::path_for(&first)),
-        };
+        let story = case_file.story.clone();
+        let notes = Notes { path: case_path.clone(), notes: case_file.notes.clone() };
         let mut v = Viewer {
             store,
             files: opts.files,
@@ -1174,6 +1197,8 @@ impl Viewer {
             press_hit: None,
             drag_grab: V2::default(),
             rows: None,
+            rows_key: None,
+            edge_drafts: HashMap::new(),
             notes_draft: String::new(),
             notes_shown: String::new(),
             pending_verdict: None,
@@ -1190,6 +1215,7 @@ impl Viewer {
             fps_count: 0,
             fps_since: std::time::Instant::now(),
             frames_seen: 0,
+            keep_motion: opts.motion || std::env::var_os("MASSTIN_VIEW_MOTION").is_some_and(|v| !v.is_empty() && v != "0"),
             cursor: 0,
             playing: false,
             rate: 4.0,
@@ -1200,7 +1226,6 @@ impl Viewer {
             edge_born: Vec::new(),
             last_frame: std::time::Instant::now(),
             style,
-            views_path,
             saved: vf.views,
             builtin,
             preset: String::new(),
@@ -1214,8 +1239,12 @@ impl Viewer {
             keep_as_asked: false,
             restore_places: None,
             story,
-            story_path,
-            case: case_path,
+            case: Some(case_path),
+            case_named,
+            case_frozen,
+            kept: Default::default(),
+            save_said: Default::default(),
+            save_failed_with: Default::default(),
             steps: Vec::new(),
             step_of_event: Vec::new(),
             presenting: false,
@@ -1396,6 +1425,8 @@ impl Viewer {
             show_last_log: false,
         };
         v.requery(true);
+        v.mark_kept();
+        v.say_of_the_file(&case_said);
         // `--filter` and `--select`: the window opens in Timeline mode,
         // narrowed, on a row (both were checked before the window opened)
         for f in &opts.filters {
@@ -1532,6 +1563,7 @@ impl Viewer {
         self.hovered = None;
         self.ctx_target = None;
         self.mark_dialog = None;
+        self.keep_edge_draft();
         self.rows = None;
         self.cursor = self.graph.events.len();
         self.playing = false;
@@ -1700,15 +1732,7 @@ impl Viewer {
     }
 
     fn save_story(&self) {
-        if let Some(p) = &self.case {
-            if let Err(e) = self.write_case(p) {
-                eprintln!("masstin: cannot save {}: {}", p.display(), e);
-            }
-            return;
-        }
-        if let Err(e) = self.story.save(&self.story_path) {
-            eprintln!("masstin: cannot save {}: {}", self.story_path.display(), e);
-        }
+        self.persist();
     }
 
     /// How much of the view is revealed: events fully shown, and the
@@ -1856,11 +1880,26 @@ impl Viewer {
 
     // ───────────────────────── rows & marks ─────────────────────────
 
+    /// What was typed on the connection whose rows are open and not written
+    /// yet (its note, a verdict chosen): kept under the connection, so that
+    /// picking a host, another connection or changing the view does not
+    /// lose it. It used to go with the selection, without a word.
+    pub(super) fn keep_edge_draft(&mut self) {
+        let Some(key) = self.rows_key.take() else { return };
+        if self.notes_draft.trim() != self.notes_shown.trim() || self.pending_verdict.is_some() {
+            self.edge_drafts.insert(key, (std::mem::take(&mut self.notes_draft), self.pending_verdict.take()));
+            self.notes_shown.clear();
+            self.status = "What you typed on that connection is not written yet: it is kept, and is back in its box when you pick the connection again".into();
+        }
+    }
+
     fn load_rows(&mut self, edge: usize) {
         if matches!(&self.rows, Some((e, _, _)) if *e == edge) {
             return;
         }
+        self.keep_edge_draft();
         let g = &self.graph.edges[edge];
+        let key: EdgeKey = (g.src, g.dst, g.user, g.result);
         let total = g.rows.len();
         let mut out = Vec::new();
         for &ei in g.rows.iter().take(300) {
@@ -1874,6 +1913,12 @@ impl Viewer {
         self.mark_msg.clear();
         self.row_pick = vec![false; out.len()];
         self.rows = Some((edge, out, total));
+        if let Some((text, verdict)) = self.edge_drafts.remove(&key) {
+            self.notes_draft = text;
+            self.pending_verdict = verdict;
+            self.mark_msg = "what you typed here before is back, not written yet".into();
+        }
+        self.rows_key = Some(key);
     }
 
     fn save_mark(&mut self, edge: usize) {
@@ -1885,6 +1930,8 @@ impl Viewer {
                 let g = &mut self.graph.edges[edge];
                 g.verdicts = [0; 4];
                 g.verdicts[verdict as usize] = rows.len() as u32;
+                // written: nothing of it is pending any more
+                self.rows_key = None;
                 self.rows = None;
                 self.load_rows(edge);
             }
@@ -2046,6 +2093,7 @@ impl Viewer {
                         g.verdicts[v as usize] += 1;
                     }
                 }
+                self.rows_key = None;
                 self.rows = None;
                 self.load_rows(edge);
                 self.pending_verdict = None;
@@ -2549,20 +2597,27 @@ impl Viewer {
         ViewsFile { views: self.saved.clone(), last_style: Some(self.style_to_save()), merges: self.merges.clone(), subnets: self.subnet_defs.clone() }
     }
 
+    /// Write what the window keeps (views, style, merged hosts, subnets,
+    /// story, notes) into its one file. A failure is said once in the status
+    /// line and on the console; what is kept stays in memory.
     fn persist(&self) {
-        if let Some(p) = &self.case {
-            if let Err(e) = self.write_case(p) {
-                eprintln!("masstin: cannot save {}: {}", p.display(), e);
+        let Some(p) = &self.case else { return };
+        match self.write_case(p) {
+            Ok(()) => self.save_failed_with.borrow_mut().clear(),
+            Err(e) => {
+                let text = e.to_string();
+                let text = if crate::view::codes::of(&text).is_some() { text } else { crate::view::codes::msg(crate::timeline_file::E_WRITE, format!("{} cannot be written: {}", p.display(), text)) };
+                if *self.save_failed_with.borrow() != text {
+                    eprintln!("masstin: {}", text);
+                    *self.save_said.borrow_mut() = Some(text.clone());
+                    *self.save_failed_with.borrow_mut() = text;
+                }
             }
-            return;
-        }
-        if let Err(e) = self.views_now().save(&self.views_path) {
-            eprintln!("masstin: cannot save {}: {}", self.views_path.display(), e);
         }
     }
 
-    /// Everything the case keeps, written to `path`.
-    pub(super) fn write_case(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// What the case keeps now.
+    fn case_now(&self) -> CaseFile {
         // (with the timelines that could not be found when the case was
         // opened: a share that is down today is still part of the case)
         let mut timelines: Vec<String> = self.files.iter().map(|f| case::absolute(f)).collect();
@@ -2571,8 +2626,51 @@ impl Viewer {
                 timelines.push(m.clone());
             }
         }
-        let c = CaseFile { masstin_case: 1, timelines, views: self.views_now(), story: self.story.clone(), notes: self.notes.notes.clone() };
-        c.save(path)
+        CaseFile { masstin_case: 1, timelines, views: self.views_now(), story: self.story.clone(), notes: self.notes.notes.clone() }
+    }
+
+    /// What the window keeps is what its file holds (or would hold): from
+    /// here on only a change is written. Called when a file was opened.
+    pub(super) fn mark_kept(&self) {
+        *self.kept.borrow_mut() = serde_json::to_string(&self.case_now()).ok();
+    }
+
+    /// What went wrong reading or tidying the timeline's file, in the status
+    /// line and on the console.
+    pub(super) fn say_of_the_file(&mut self, said: &[String]) {
+        for s in said {
+            eprintln!("masstin: {}", s);
+        }
+        if !said.is_empty() {
+            self.status = said.join(" · ");
+        }
+    }
+
+    /// The case the analyst named, when the window is on one (not the
+    /// timeline's own file).
+    pub(super) fn named_case(&self) -> Option<&std::path::PathBuf> {
+        self.case.as_ref().filter(|_| self.case_named)
+    }
+
+    /// Everything the case keeps, written to `path`. Into the window's own
+    /// file nothing is written when it would say what it already says, so
+    /// the file of a timeline is made by the first thing worth keeping.
+    pub(super) fn write_case(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let c = self.case_now();
+        let own = self.case.as_deref() == Some(path);
+        if !own {
+            return c.save(path);
+        }
+        if let Some(why) = &self.case_frozen {
+            return Err(std::io::Error::other(why.clone()));
+        }
+        let now = serde_json::to_string(&c).map_err(std::io::Error::other)?;
+        if self.kept.borrow().as_deref() == Some(now.as_str()) {
+            return Ok(());
+        }
+        c.save(path)?;
+        *self.kept.borrow_mut() = Some(now);
+        Ok(())
     }
 
     /// Where recordings and films go: next to the case file when there is
@@ -2584,11 +2682,11 @@ impl Viewer {
         }
     }
 
-    /// The notes, in the case file when there is one.
+    /// The notes, into the one file with the rest.
     pub(super) fn save_notes(&self) -> std::io::Result<()> {
         match &self.case {
             Some(p) => self.write_case(p),
-            None => self.notes.save(),
+            None => Ok(()),
         }
     }
 
@@ -3840,7 +3938,12 @@ impl Viewer {
             // the dust and the stars move on their own
             keep_moving = true;
         }
-        if keep_moving {
+        // a window that is not the one being used does not move on its own:
+        // a replay, a presentation, a recording or a film goes on, the dust,
+        // the flow of the edges and the halos wait for the window to be
+        // back in front (any event there draws a frame, and they go on)
+        let in_front = ui.ctx().input(|i| i.focused);
+        if keep_moving && (in_front || self.playing || self.presenting || self.export.is_some() || self.film.is_some() || !self.auto.is_empty()) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
 
@@ -5220,7 +5323,7 @@ impl Viewer {
                     self.show_export = true;
                 }
                 ui.label(egui::RichText::new(format!("{} steps · {} rows · {:.0} s", self.steps.len(), self.graph.events.len(), total)).color(MUTED));
-                ui.label(egui::RichText::new(self.case.as_ref().unwrap_or(&self.story_path).to_string_lossy()).small().color(MUTED));
+                ui.label(egui::RichText::new(self.case.as_ref().map(|c| c.to_string_lossy().to_string()).unwrap_or_default()).small().color(MUTED));
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -6606,6 +6709,20 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
+/// A connection of the view by what stays the same when the view is drawn
+/// again: origin, destination, account (None: several folded), result.
+pub(super) type EdgeKey = (u32, u32, Option<u32>, u8);
+
+/// Under this name the context holds whether motion is off (see [`still`]).
+const STILL: &str = "masstin-still";
+
+/// Whether nothing is to move by itself (motion off: by the analyst, by the
+/// light mode of a window drawn by the CPU, by slow frames): the drawings
+/// that have no hand on the style ask here before asking for another frame.
+pub(super) fn still(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(STILL))).unwrap_or(false)
+}
+
 impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
@@ -6623,6 +6740,10 @@ impl Viewer {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let __ui_start = std::time::Instant::now();
         self.ui_inner(ui);
+        let said = self.save_said.borrow_mut().take();
+        if let Some(e) = said {
+            self.status = e;
+        }
         self.inside_ms = self.inside_ms * 0.8 + __ui_start.elapsed().as_secs_f32() * 1000.0 * 0.2;
         self.ui_end = Some(std::time::Instant::now());
     }
@@ -6657,6 +6778,8 @@ impl Viewer {
                 self.fps_since = now;
             }
         }
+        // what the wizard's own drawings ask: nothing moves by itself with motion off
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(STILL), !self.style.motion));
         self.watch_frame_cost(dt);
         self.watch_safeguard();
         self.watch_files(&ctx);

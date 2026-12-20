@@ -50,6 +50,18 @@ pub const AGENT_MISSING: &str = "E-VIEW-AGENT-MISSING";
 pub const AGENT_FAILED: &str = "E-VIEW-AGENT-FAILED";
 /// Nothing to hand to agentc00pr: no timeline open, or rows without an event.
 pub const AGENT_NOTHING: &str = "E-VIEW-AGENT-NOTHING";
+/// The one file of a timeline (or a case) is there and does not read.
+pub const STATE_CORRUPT: &str = crate::timeline_file::E_CORRUPT;
+/// The one file of a timeline (or a case) could not be written.
+pub const STATE_WRITE: &str = crate::timeline_file::E_WRITE;
+/// A file an older version left could not be taken into the one file.
+pub const STATE_ADOPT: &str = crate::timeline_file::E_ADOPT;
+/// Another program kept writing the one file.
+pub const STATE_BUSY: &str = crate::timeline_file::E_BUSY;
+/// `-a state --part` that names no part kept.
+pub const STATE_PART: &str = crate::timeline_file::E_PART;
+/// OpenGL could not open the window and the CPU could not draw it either.
+pub const WINDOW: &str = "E-VIEW-WINDOW";
 
 /// Every code, with what it means in a line.
 pub const ALL: &[(&str, &str)] = &[
@@ -74,6 +86,12 @@ pub const ALL: &[(&str, &str)] = &[
     (AGENT_MISSING, "agentc00pr was not found"),
     (AGENT_FAILED, "agentc00pr answered with an error"),
     (AGENT_NOTHING, "nothing to hand to agentc00pr"),
+    (STATE_CORRUPT, "the file of what is kept is there and does not read"),
+    (STATE_WRITE, "the file of what is kept could not be written"),
+    (STATE_ADOPT, "a file of an older version could not be taken into the one file"),
+    (STATE_BUSY, "another program kept writing the file of what is kept"),
+    (STATE_PART, "--part that names no part kept"),
+    (WINDOW, "neither OpenGL nor the CPU could open the window"),
 ];
 
 /// A message with its code in front: `[E-VIEW-STALE] the text`.

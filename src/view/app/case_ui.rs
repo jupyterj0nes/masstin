@@ -48,17 +48,18 @@ impl Viewer {
                     if let Some(st) = c.views.last_style.clone() {
                         v.style = st;
                     }
-                    v.views_path = ViewsFile::path_for(&v.files[0]);
-                    v.story_path = Story::path_for(&v.files[0]);
                     v.story = c.story.clone();
                     v.notes = Notes { path: path.clone(), notes: c.notes.clone() };
                     v.case = Some(path.clone());
+                    v.case_named = true;
+                    v.case_frozen = None;
                     v.remembered.clear();
                     if v.draft.view == View::Findings && !v.store.edges.iter().any(|e| e.hunt != 0) {
                         v.draft.view = View::All;
                     }
                     v.fit_pending = true;
                     v.requery(true);
+                    v.mark_kept();
                     v.status = if missing.is_empty() { format!("Case {}: {}", name, v.status) } else { format!("Case {}, without {} (not found): {}", name, missing.join(", "), v.status) };
                     remember(&[path.to_string_lossy().to_string()]);
                     v.recent = load_recent();
@@ -70,10 +71,12 @@ impl Viewer {
     }
 
     /// Evidence › Save as a case…: from then on everything kept goes to that
-    /// file and nothing is written next to the timelines.
+    /// file and nothing is written next to the timelines. The timeline's own
+    /// file, if it has one, stays as it is with what the parsers and the
+    /// hunt wrote there.
     pub(super) fn save_case_as(&mut self) {
         let mut dialog = rfd::FileDialog::new().set_title("Save the case as").add_filter("masstin case", &[case::EXT]).set_file_name(case::suggested_name(self.files.first().map(|s| s.as_str())));
-        if let Some(dir) = self.case.as_ref().and_then(|c| c.parent()) {
+        if let Some(dir) = self.named_case().and_then(|c| c.parent()) {
             dialog = dialog.set_directory(dir);
         }
         let Some(mut p) = dialog.save_file() else { return };
@@ -84,6 +87,9 @@ impl Viewer {
             Ok(()) => {
                 self.notes.path = p.clone();
                 self.case = Some(p.clone());
+                self.case_named = true;
+                self.case_frozen = None;
+                self.mark_kept();
                 self.status = format!("The case is kept in {}: nothing is written next to the timelines from now on", p.display());
                 remember(&[p.to_string_lossy().to_string()]);
                 self.recent = load_recent();

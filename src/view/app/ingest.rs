@@ -415,20 +415,15 @@ impl Viewer {
             return false;
         }
         // timelines added to the open case stay in it; others leave it
-        let in_case = self.case.is_some() && self.files.iter().all(|f| files.contains(f));
-        // Another timeline is another set of side files: its saved views,
-        // its subnets and its merges are read from ITS views file. Only the
-        // merges were, so the next change of style wrote the views of the
-        // timeline open before (or none) over the ones this timeline had.
-        // A timeline with its masstin file next to it (the parsers and the
-        // hunt make it) is opened as that case: what is kept goes there,
-        // not into more files next to the timeline.
+        let in_case = self.case_named && self.files.iter().all(|f| files.contains(f));
+        // Another timeline has its own file: its saved views, its subnets,
+        // its merges, its story and its notes are read from there, and what
+        // is kept from now on goes there (the parsers and the hunt write
+        // the same file), not into the file of the timeline open before.
         let own_case = if in_case { None } else { case::of_timeline(&files) };
-        let own = if in_case || own_case.is_some() { None } else { Some(ViewsFile::load(&ViewsFile::path_for(&files[0]))) };
-        let merges = match (&own_case, &own) {
-            (Some((_, c)), _) => c.views.merges.clone(),
-            (None, Some(vf)) => vf.merges.clone(),
-            (None, None) => self.merges.clone(),
+        let merges = match &own_case {
+            Some(own) => own.case.views.merges.clone(),
+            None => self.merges.clone(),
         };
         let what = if files.len() == 1 { std::path::Path::new(&files[0]).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| files[0].clone()) } else { format!("{} timelines", files.len()) };
         self.load_then(
@@ -440,15 +435,7 @@ impl Viewer {
                     v.adopt_store(s);
                     v.files = files;
                     v.merges = merges;
-                    if let Some(vf) = own {
-                        v.saved = vf.views;
-                        v.subnet_defs = vf.subnets;
-                        if let Some(st) = vf.last_style {
-                            v.style = st;
-                        }
-                        v.case_missing.clear();
-                    }
-                    if let Some((_, c)) = &own_case {
+                    if let Some(c) = own_case.as_ref().map(|o| &o.case) {
                         v.saved = c.views.views.clone();
                         v.subnet_defs = c.views.subnets.clone();
                         if let Some(st) = c.views.last_style.clone() {
@@ -461,21 +448,14 @@ impl Viewer {
                     v.hunt_form = super::hunt::HuntForm::default();
                     v.merge_form = super::tasks::MergeForm { inputs: Vec::new(), output: String::new(), from: String::new(), to: String::new(), carry: String::new() };
                     v.builtin = super::super::views::builtin_views(v.store.t_max);
-                    v.views_path = ViewsFile::path_for(&v.files[0]);
-                    v.story_path = Story::path_for(&v.files[0]);
-                    if !in_case {
-                        match own_case {
-                            Some((p, c)) => {
-                                v.story = c.story;
-                                v.notes = Notes { path: p.clone(), notes: c.notes };
-                                v.case = Some(p);
-                            }
-                            None => {
-                                v.case = None;
-                                v.story = Story::load(&v.story_path);
-                                v.notes = Notes::load(&Notes::path_for(&v.files[0]));
-                            }
-                        }
+                    let mut said = Vec::new();
+                    if let Some(own) = own_case {
+                        v.story = own.case.story;
+                        v.notes = Notes { path: own.path.clone(), notes: own.case.notes };
+                        v.case = Some(own.path);
+                        v.case_named = false;
+                        v.case_frozen = own.frozen;
+                        said = own.said;
                     }
                     v.remembered.clear();
                     if v.draft.view == View::Findings && !v.store.edges.iter().any(|e| e.hunt != 0) {
@@ -484,14 +464,20 @@ impl Viewer {
                     v.fit_pending = true;
                     v.requery(true);
                     v.status = format!("Opened: {}", v.status);
-                    match v.case.clone() {
+                    match v.named_case().cloned() {
+                        // a timeline added to the case the analyst named: the case names it from now on
                         Some(p) => {
                             if let Err(e) = v.write_case(&p) {
                                 v.status = format!("cannot write the case {}: {}", p.display(), e);
                             }
                             remember(&[p.to_string_lossy().to_string()]);
                         }
-                        None => remember(&v.files),
+                        // the timeline's own file: written by the first thing worth keeping
+                        None => {
+                            v.mark_kept();
+                            v.say_of_the_file(&said);
+                            remember(&v.files);
+                        }
                     }
                     v.recent = load_recent();
                 }
@@ -1174,7 +1160,10 @@ impl Viewer {
         draw::background(&painter, canvas, BG, BG_CENTRE, (0.0, 0.0), 1.0, draw::BgStyle { grid: self.style.grid, vignette: self.style.vignette, arcade, t: now, motion: self.style.motion });
         if self.style.motion && !arcade {
             draw::dust(&painter, canvas, now);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            // (it waits while another window is the one in use)
+            if ui.ctx().input(|i| i.focused) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
         }
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         let w = 560.0f32.min(canvas.width() - 40.0);
@@ -1316,10 +1305,15 @@ pub(super) fn stepper(ui: &mut egui::Ui, step: usize, labels: &[&str]) {
     }
     // the step under way breathes
     if step < n {
-        let t = ui.input(|i| i.time) as f32;
-        let beat = (t * 2.2).sin() * 0.5 + 0.5;
-        p.circle_stroke(Pos2::new(xs[step], y), 13.5 + 3.0 * beat, Stroke::new(1.2, draw::fade(theme::CYAN, 0.35 * (1.0 - beat))));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        if super::still(ui.ctx()) || !ui.input(|i| i.focused) {
+            // motion off, or another window in use: a ring that stays
+            p.circle_stroke(Pos2::new(xs[step], y), 15.0, Stroke::new(1.2, draw::fade(theme::CYAN, 0.3)));
+        } else {
+            let t = ui.input(|i| i.time) as f32;
+            let beat = (t * 2.2).sin() * 0.5 + 0.5;
+            p.circle_stroke(Pos2::new(xs[step], y), 13.5 + 3.0 * beat, Stroke::new(1.2, draw::fade(theme::CYAN, 0.35 * (1.0 - beat))));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        }
     }
     for (i, l) in labels.iter().enumerate() {
         let c = Pos2::new(xs[i], y);
@@ -1515,7 +1509,9 @@ fn bar_ui(ui: &mut egui::Ui, pos: u64, len: u64, msg: &str, done: bool) {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         p.with_clip_rect(fill).add(egui::Shape::mesh(mesh));
-        if !done {
+        // the gleam that runs along a bar under way: not with motion off
+        // (the bar still grows as the work reports)
+        if !done && !super::still(ui.ctx()) {
             let t = ui.input(|i| i.time) as f32;
             let x = fill.left() + (t * 0.8).fract() * fill.width();
             p.with_clip_rect(fill).rect_filled(Rect::from_center_size(Pos2::new(x, fill.center().y), Vec2::new(24.0, fill.height())), CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 64));

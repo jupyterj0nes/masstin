@@ -97,8 +97,8 @@ impl Viewer {
                     ui.close();
                     self.pick_case();
                 }
-                let save_case = ui.add_enabled_ui(!self.files.is_empty(), |ui| icon_button(ui, ic::FLOPPY_DISK, if self.case.is_some() { "Save case as…" } else { "Save as a case…" })).inner;
-                if save_case.on_hover_text("Keep this case in one file, wherever you choose: from then on nothing is written next to the timelines").clicked() {
+                let save_case = ui.add_enabled_ui(!self.files.is_empty(), |ui| icon_button(ui, ic::FLOPPY_DISK, if self.case_named { "Save case as…" } else { "Save as a case…" })).inner;
+                if save_case.on_hover_text("Keep this case in one file, wherever you choose: from then on nothing is written next to the timelines. Without it, what you keep goes to the one file of the timeline next to it (<name>.masstin, or <name>.agentc00pr when agentc00pr made one)").clicked() {
                     ui.close();
                     self.save_case_as();
                 }
@@ -131,7 +131,7 @@ impl Viewer {
                     }
                 });
                 ui.separator();
-                if let Some(c) = &self.case {
+                if let Some(c) = self.named_case() {
                     ui.label(egui::RichText::new("Case").small().color(theme::DIM));
                     ui.label(egui::RichText::new(format!("{}  {}", ic::ARCHIVE, c.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).color(theme::MUTED)).on_hover_text(c.to_string_lossy());
                 }
@@ -141,7 +141,7 @@ impl Viewer {
                         ui.label(egui::RichText::new(std::path::Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone())).color(theme::MUTED)).on_hover_text(&f);
                     }
                 }
-                let here = self.case.as_ref().map(|c| c.to_string_lossy().to_string());
+                let here = self.named_case().map(|c| c.to_string_lossy().to_string());
                 let recent: Vec<String> = self.recent.iter().filter(|f| !self.files.contains(f) && here.as_ref() != Some(*f) && std::path::Path::new(f).is_file()).take(8).cloned().collect();
                 if !recent.is_empty() {
                     ui.label(egui::RichText::new("Recent").small().color(theme::DIM));

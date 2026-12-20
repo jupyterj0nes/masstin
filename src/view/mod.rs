@@ -43,6 +43,9 @@ pub struct Options {
     pub filters: Vec<String>,
     /// open in Timeline mode on this row, its detail shown (`--select`)
     pub select: Option<String>,
+    /// keep the motion and the effects on where the window would turn them
+    /// off by itself (drawn by the CPU, slow frames): `--motion`
+    pub motion: bool,
 }
 
 /// What draws the window.
@@ -59,90 +62,71 @@ pub(crate) enum Backend {
 /// basic one (a VM or a server without a GPU driver). There OpenGL is the
 /// generic 1.1 driver (too old for the viewer) and Direct3D is WARP, both the
 /// CPU emulating a GPU: masstin's own CPU rasteriser draws instead, about seven
-/// times quicker than WARP measured over RDP. Linux and macOS keep OpenGL.
+/// times quicker than WARP measured over RDP. Linux and macOS keep OpenGL,
+/// and go to the CPU only when OpenGL cannot open the window
+/// ([`after_opengl_failed`]). The look at the machine is the `softwin`
+/// crate's, the same every tool of the family asks.
 fn pick_renderer() -> (Backend, String) {
-    #[cfg(windows)]
-    {
-        if remote_session() {
-            return (Backend::Software, "a remote desktop session: no GPU to draw with".to_string());
-        }
-        let adapters = display_adapters();
-        if std::env::var_os("MASSTIN_VIEW_DEBUG").is_some() {
-            eprintln!("[view] display adapters: {}", if adapters.is_empty() { "none".to_string() } else { adapters.join(", ") });
-        }
-        if basic_display_only(&adapters) {
-            return (Backend::Software, "no GPU driver, only the basic display adapter".to_string());
-        }
+    let (on_cpu, why) = softwin::should_draw_on_cpu();
+    if std::env::var_os("MASSTIN_VIEW_DEBUG").is_some() {
+        eprintln!("[view] renderer picked by the machine: {} ({})", if on_cpu { "software" } else { "glow" }, why);
     }
-    (Backend::Glow, String::new())
+    if on_cpu { (Backend::Software, why) } else { (Backend::Glow, String::new()) }
 }
 
-/// Whether this process runs in a remote desktop session (`SM_REMOTESESSION`).
-#[cfg(windows)]
-fn remote_session() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetSystemMetrics(n: i32) -> i32;
+/// OpenGL did not open the window: what happens next. `asked_for_opengl`:
+/// `--renderer glow` was given, so nothing else is tried. `untouched`: the
+/// timeline read is still here to hand to the other renderer (OpenGL failed
+/// before the window existed, which is how a missing driver fails).
+/// Ok: the line to say before the CPU draws the window. Err: what the
+/// command ends with (`E-VIEW-WINDOW`).
+pub(crate) fn after_opengl_failed(error: &str, asked_for_opengl: bool, untouched: bool) -> Result<String, String> {
+    if asked_for_opengl {
+        return Err(codes::msg(codes::WINDOW, format!("OpenGL could not open the window ({}), and `--renderer glow` asks for OpenGL alone. Leave the option out, or give `--renderer software`, and masstin's CPU rasteriser draws the window", error)));
     }
-    // SAFETY: a plain Win32 query with a constant argument
-    unsafe { GetSystemMetrics(0x1000) != 0 }
-}
-
-/// The names of the active display adapters (`EnumDisplayDevicesW`).
-#[cfg(windows)]
-fn display_adapters() -> Vec<String> {
-    #[repr(C)]
-    struct DisplayDeviceW {
-        cb: u32,
-        device_name: [u16; 32],
-        device_string: [u16; 128],
-        state_flags: u32,
-        device_id: [u16; 128],
-        device_key: [u16; 128],
+    if !untouched {
+        return Err(codes::msg(codes::WINDOW, format!("the window drawn by OpenGL ended with an error: {}. `--renderer software` draws it with the CPU", error)));
     }
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumDisplayDevicesW(device: *const u16, index: u32, out: *mut DisplayDeviceW, flags: u32) -> i32;
-    }
-    const DISPLAY_DEVICE_ACTIVE: u32 = 0x1;
-    let mut out = Vec::new();
-    for i in 0..32u32 {
-        let mut d = DisplayDeviceW { cb: std::mem::size_of::<DisplayDeviceW>() as u32, device_name: [0; 32], device_string: [0; 128], state_flags: 0, device_id: [0; 128], device_key: [0; 128] };
-        // SAFETY: the struct is the documented layout, its size in `cb`, and outlives the call
-        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d, 0) } == 0 {
-            break;
-        }
-        if d.state_flags & DISPLAY_DEVICE_ACTIVE == 0 {
-            continue;
-        }
-        let n = d.device_string.iter().position(|&c| c == 0).unwrap_or(d.device_string.len());
-        out.push(String::from_utf16_lossy(&d.device_string[..n]));
-    }
-    out
-}
-
-/// No adapter, or only the ones Windows draws by itself without a GPU driver.
-fn basic_display_only(adapters: &[String]) -> bool {
-    adapters.is_empty()
-        || adapters.iter().all(|a| {
-            let l = a.to_ascii_lowercase();
-            ["basic display", "basic render", "hyper-v video", "remote display", "rdp "].iter().any(|k| l.contains(k))
-        })
+    Ok(format!("OpenGL could not open the window ({}): drawn by the CPU instead (masstin's own rasteriser; `--renderer software` asks for it from the start)", error))
 }
 
 #[cfg(test)]
 mod renderer_pick_tests {
-    use super::basic_display_only;
+    use super::*;
 
     #[test]
-    fn basic_adapters_are_told_from_gpus() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(basic_display_only(&s(&[])));
-        assert!(basic_display_only(&s(&["Microsoft Basic Display Adapter"])));
-        assert!(basic_display_only(&s(&["Microsoft Hyper-V Video", "Microsoft Basic Display Adapter"])));
-        assert!(!basic_display_only(&s(&["NVIDIA GeForce GTX 1050", "Intel(R) UHD Graphics 630"])));
-        assert!(!basic_display_only(&s(&["Microsoft Basic Display Adapter", "AMD Radeon RX 6800"])));
-        assert!(!basic_display_only(&s(&["VMware SVGA 3D"])));
+    fn when_opengl_cannot_open_the_window_the_cpu_draws_it() {
+        // nothing asked: the CPU, with one line that says why
+        let line = after_opengl_failed("no suitable GL config", false, true).unwrap();
+        assert!(line.starts_with("OpenGL could not open the window (no suitable GL config): drawn by the CPU instead"), "{line}");
+        assert!(!line.contains('\n'), "one line");
+        // OpenGL asked for by name: the failure ends the command, with its code
+        let e = after_opengl_failed("no suitable GL config", true, true).unwrap_err();
+        assert_eq!(codes::of(&e), Some(codes::WINDOW));
+        assert!(e.contains("--renderer software"), "{e}");
+        // the window had opened and then failed: the timeline went with it
+        let e = after_opengl_failed("context lost", false, false).unwrap_err();
+        assert_eq!(codes::of(&e), Some(codes::WINDOW));
+    }
+
+    #[test]
+    fn the_command_is_run_again_on_the_cpu_as_it_was_typed() {
+        let args: Vec<std::ffi::OsString> = ["-a", "view", "-f", "WS01.csv", "--filter", "+alice"].iter().map(Into::into).collect();
+        let c = on_cpu_again(std::path::Path::new("/opt/masstin"), &args);
+        assert_eq!(c.get_program(), "/opt/masstin");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        let env: Vec<(String, String)> = c.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.unwrap().to_string_lossy().to_string())).collect();
+        assert!(env.contains(&("MASSTIN_VIEW_RENDERER".to_string(), "software".to_string())), "{:?}", env);
+        assert!(env.contains(&(FELL_BACK.to_string(), "1".to_string())), "it cannot fall back twice, and says why the CPU draws");
+    }
+
+    #[test]
+    fn the_machine_is_asked_once_and_says_why() {
+        let (backend, why) = pick_renderer();
+        // a machine that draws with the CPU says why; one with OpenGL has nothing to say
+        assert_eq!(backend == Backend::Software, !why.is_empty());
+        #[cfg(not(windows))]
+        assert!(backend == Backend::Glow || softwin::should_draw_on_cpu().0);
     }
 }
 
@@ -269,19 +253,18 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
             opts.case = Some(opts.files.remove(k));
         }
     }
-    // a timeline that has its masstin file next to it is opened as that case
-    if opts.case.is_none() {
-        if let Some((p, c)) = case::of_timeline(&opts.files) {
-            c.save(&p).map_err(|e| format!("cannot write {}: {}", p.display(), e))?;
-            opts.case = Some(p.to_string_lossy().to_string());
-        }
-    }
     let mut case_merges = None;
     if let Some(p) = opts.case.clone() {
         let c = case::open_for(std::path::Path::new(&p), &opts.files)?;
         crate::banner::print_info(&format!("Case: {} (the views, the style, the story and the notes are kept in it)", p));
         opts.files = c.timelines;
         case_merges = Some(c.views.merges);
+    } else if let Some(own) = case::of_timeline(&opts.files) {
+        // no case named: what is kept goes to the timeline's own file, which
+        // is made by the first thing worth keeping (the window reads it again
+        // and says what went wrong with it, if anything did)
+        crate::banner::print_info(&format!("Kept in: {} (the views, the style, the story and the notes of this timeline{})", own.path.display(), if own.path.is_file() { "" } else { "; made when there is something to keep" }));
+        case_merges = Some(own.case.views.merges);
     }
     let store = if opts.files.is_empty() {
         crate::banner::print_phase("1", "2", "No timeline given: the window opens on its welcome (open one, or drop evidence on it)");
@@ -291,7 +274,7 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         for f in &opts.files {
             crate::banner::print_phase_detail("File:", f);
         }
-        let merges = case_merges.unwrap_or_else(|| views::ViewsFile::load(&views::ViewsFile::path_for(&opts.files[0])).merges);
+        let merges = case_merges.unwrap_or_default();
         store::Store::load_with(&opts.files, opts.alpha, &merges)?
     };
     if !opts.files.is_empty() {
@@ -331,22 +314,67 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     let app_opts = opts;
     match backend {
         Backend::Software => {
+            let why = if std::env::var_os(FELL_BACK).is_some() { "OpenGL could not open the window".to_string() } else { why };
             crate::banner::print_info(&format!("Renderer: software, drawn by the CPU ({})", why));
-            let ctx = egui::Context::default();
-            // where a frame's time goes, under the name masstin has always given the switch
-            if let Some(v) = std::env::var_os("MASSTIN_VIEW_DEBUG").filter(|_| std::env::var_os("SOFTWIN_VIEW_DEBUG").is_none()) {
-                std::env::set_var("SOFTWIN_VIEW_DEBUG", v);
-            }
-            let info = format!("software · masstin's CPU rasteriser · {}", softwin::simd_name());
-            let viewer = app::Viewer::create(&ctx, info, store, app_opts);
-            softwin::run(viewport, ctx, viewer).map_err(Box::<dyn std::error::Error>::from)?;
+            run_software(viewport, store, app_opts)?;
         }
         Backend::Glow => {
-            let native = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-            eframe::run_native("masstin", native, Box::new(move |cc| Ok(Box::new(app::Viewer::new(cc, store, app_opts))))).map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
+            let native = eframe::NativeOptions { viewport: viewport.clone(), renderer: eframe::Renderer::Glow, ..Default::default() };
+            // the timeline read goes to whichever of the two opens the window:
+            // OpenGL takes it when its window is made, so after a failure
+            // before that it is still here for the CPU
+            let load = std::rc::Rc::new(std::cell::RefCell::new(Some((store, app_opts))));
+            let for_opengl = load.clone();
+            let ran = eframe::run_native(
+                "masstin",
+                native,
+                Box::new(move |cc| match for_opengl.borrow_mut().take() {
+                    Some((store, opts)) => Ok(Box::new(app::Viewer::new(cc, store, opts)) as Box<dyn eframe::App>),
+                    None => Err("the window was asked for twice".into()),
+                }),
+            );
+            if let Err(e) = ran {
+                let rest = load.borrow_mut().take();
+                let line = after_opengl_failed(&e.to_string(), matches!(asked.as_str(), "glow" | "opengl"), rest.is_some())?;
+                // the timeline is read again by the process that draws it
+                drop(rest);
+                crate::banner::print_info(&line);
+                let exe = std::env::current_exe().map_err(|e| codes::msg(codes::WINDOW, format!("OpenGL could not open the window, and masstin could not find itself to start again on the CPU: {}", e)))?;
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                let ended = on_cpu_again(&exe, &args).status().map_err(|e| codes::msg(codes::WINDOW, format!("OpenGL could not open the window, and masstin could not be started again on the CPU: {}", e)))?;
+                if !ended.success() {
+                    return Err(Box::from(codes::msg(codes::WINDOW, format!("OpenGL could not open the window, and the window drawn by the CPU ended with an error ({})", ended))));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Set for the process [`on_cpu_again`] starts: it says why the CPU draws.
+const FELL_BACK: &str = "MASSTIN_VIEW_FELL_BACK";
+
+/// The same command once more, drawn by the CPU. A process has one window
+/// system loop for its whole life (winit refuses a second one), and OpenGL's
+/// attempt made it: the CPU's window cannot open in this process after
+/// that, so it opens in a new one of the same command, with the renderer
+/// said through the environment. That one cannot fall back again.
+pub(crate) fn on_cpu_again(exe: &std::path::Path, args: &[std::ffi::OsString]) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    c.args(args).env("MASSTIN_VIEW_RENDERER", "software").env(FELL_BACK, "1");
+    c
+}
+
+/// The window drawn by the CPU, in the `softwin` crate's window.
+fn run_software(viewport: egui::ViewportBuilder, store: store::Store, opts: Options) -> Result<(), String> {
+    let ctx = egui::Context::default();
+    // where a frame's time goes, under the name masstin has always given the switch
+    if let Some(v) = std::env::var_os("MASSTIN_VIEW_DEBUG").filter(|_| std::env::var_os("SOFTWIN_VIEW_DEBUG").is_none()) {
+        std::env::set_var("SOFTWIN_VIEW_DEBUG", v);
+    }
+    let info = format!("software · masstin's CPU rasteriser · {}", softwin::simd_name());
+    let viewer = app::Viewer::create(&ctx, info, store, opts);
+    softwin::run(viewport, ctx, viewer).map_err(|e| e.to_string())
 }
 
 /// The cores the window may count on: what the system gives the process, or
@@ -455,7 +483,7 @@ mod mark_tests {
 
     #[test]
     fn the_options_of_the_window_are_checked_before_it_opens() {
-        let opts = |events: &[&str], renderer: Option<&str>| Options { files: Vec::new(), alpha: 0.05, focus: None, rows: None, events: events.iter().map(|s| s.to_string()).collect(), start: None, end: None, renderer: renderer.map(str::to_string), case: None, filters: Vec::new(), select: None };
+        let opts = |events: &[&str], renderer: Option<&str>| Options { files: Vec::new(), alpha: 0.05, focus: None, rows: None, events: events.iter().map(|s| s.to_string()).collect(), start: None, end: None, renderer: renderer.map(str::to_string), case: None, filters: Vec::new(), select: None, motion: false };
         assert!(check_options(&opts(&["2026-01-03 10:00:00,alice,WS01,SRV01", ",alice,,SRV01"], None)).is_ok());
         for bad in ["alice", ",,,", "yesterday,alice,WS01,SRV01"] {
             assert_eq!(codes::of(&check_options(&opts(&[bad], None)).unwrap_err()), Some(codes::EVENT_OPTION), "{bad}");

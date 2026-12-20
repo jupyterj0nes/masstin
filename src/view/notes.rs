@@ -1,7 +1,7 @@
 //! The analyst's free notes: on a host, on a connection, or on the case
 //! itself. Rows have their own `notes` column in the CSV; these are the
-//! ones that have no row to live in. Saved as `<timeline>.notes.json`
-//! next to the timeline, where a case tool can read them.
+//! ones that have no row to live in. Kept under `notes` in the one file of
+//! the timeline or in the case (see `case`).
 
 use std::path::{Path, PathBuf};
 
@@ -47,21 +47,13 @@ pub struct Notes {
 }
 
 impl Notes {
+    /// `timeline.csv` -> `timeline.notes.json`: where older versions kept
+    /// the notes of a timeline without a masstin file. Read once and taken
+    /// into the one file (`case::of_timeline`); never written now.
     pub fn path_for(first_csv: &str) -> PathBuf {
         let p = Path::new(first_csv);
         let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
         p.with_file_name(format!("{}.notes.json", stem))
-    }
-
-    pub fn load(path: &Path) -> Notes {
-        let mut n: Notes = super::views::read_side_file(path).and_then(|s| super::views::parsed_or_set_aside(path, &s)).unwrap_or_default();
-        n.path = path.to_path_buf();
-        n
-    }
-
-    pub fn save(&self) -> std::io::Result<()> {
-        let s = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        super::views::write_whole(&self.path, &s)
     }
 
     pub fn add(&mut self, target: NoteTarget, text: &str) {
@@ -79,21 +71,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notes_round_trip_next_to_the_timeline() {
-        let dir = std::env::temp_dir().join(format!("masstin-notes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let csv = dir.join("case.csv").to_string_lossy().to_string();
-        let path = Notes::path_for(&csv);
-        assert!(path.ends_with("case.notes.json"));
-        let mut n = Notes::load(&path);
+    fn notes_round_trip_as_json() {
+        assert!(Notes::path_for("/ev/case.csv").ends_with("case.notes.json"));
+        let mut n = Notes::default();
         n.add(NoteTarget::Host("SRV01".into()), "  pivot box  ");
         n.add(NoteTarget::Free, "first look");
-        n.save().unwrap();
-        let back = Notes::load(&path);
+        let back: Notes = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
         assert_eq!(back.notes.len(), 2);
         assert_eq!(back.notes[0].text, "pivot box");
         assert_eq!(back.on_host("srv01").count(), 1);
         assert_eq!(back.notes[1].target.label(), "the case");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

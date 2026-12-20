@@ -500,9 +500,38 @@ pub struct Cli {
     /// For `view`: what draws the window, `glow` (OpenGL, a GPU) or
     /// `software` (masstin's own CPU rasteriser). Left out, it is picked by
     /// itself: software over a remote desktop or without a GPU driver on
-    /// Windows, OpenGL elsewhere. `MASSTIN_VIEW_RENDERER` does the same.
+    /// Windows, OpenGL elsewhere; and when OpenGL cannot open the window
+    /// (no driver, a GL too old) the CPU draws it instead, with a line on
+    /// the console saying so. `--renderer glow` asks for OpenGL and nothing
+    /// else: then a failure ends the command (`E-VIEW-WINDOW`).
+    /// `MASSTIN_VIEW_RENDERER` does the same.
     #[arg(long)]
     renderer: Option<String>,
+
+    /// For `view`: keep the motion and the effects on (the hosts settling
+    /// into place, the glow of the edges, the grid, the spotlight) where
+    /// the window would turn them off by itself: when the CPU draws it, or
+    /// when its frames come slowly for a while (more than 85 ms each, over
+    /// ninety frames). Without this option the window turns them off there,
+    /// says it once in the status line, and from then on draws only when
+    /// something changes. View › Style turns each of them on or off at any
+    /// time. `MASSTIN_VIEW_MOTION=1` does the same; `MASSTIN_VIEW_LIGHT=1`
+    /// is the opposite: motion and effects off from the start, whatever
+    /// draws.
+    #[arg(long)]
+    motion: bool,
+
+    /// For `state`: the part of what masstin keeps of the timeline to write
+    /// out as JSON: `views` (the saved views, the style, the merged hosts,
+    /// the subnets), `story` (the presentation), `notes` (the notes on
+    /// hosts, connections and the case), `ingests` (what the timeline was
+    /// read from), `hunt` (what its hunt was run with), `hosts` (whose an
+    /// address is), `agentc00pr` (the case it was taken to), or `all`. It
+    /// goes to the file `-o` names, or to the console without `-o`. A part
+    /// the timeline does not have ends the command with `E-VIEW-STATE-PART`
+    /// and the list of the ones it has.
+    #[arg(long, value_name = "NAME")]
+    part: Option<String>,
 
     /// Threads for parsing: decoding the EVTX chunks, turning the records
     /// into rows, sorting and writing the timeline. Left out, the machine
@@ -629,6 +658,8 @@ enum ActionType {
     HostMap,
     /// Write a verdict and notes on rows of a timeline (-f), from a console: what the window's Mark does, without the window. `--rows LINE,LINE` names the rows by their line in the file (the header is line 1, the first row 2; `N:LINE` with several -f), `--verdict suspicious|confirmed|benign|none` and `--notes TEXT` say what to write; one of the two is enough, and the one left out is kept as each row has it. The timeline is written again whole into a file next to it and put in its place only when that worked, so a failure leaves it as it was. Nothing is written when a row is not in the file (E-VIEW-ROW-GONE), when the verdict is not one of the four (E-VIEW-MARK-VERDICT) or when the file is not a masstin timeline (E-VIEW-NOT-TIMELINE). The codes are in docs/viewer.md.
     Mark,
+    /// Say where masstin keeps what it remembers of a timeline (-f) and what is in it; nothing is written to it. For a timeline `DIR/NAME.csv` that is one file: `DIR/NAME.agentc00pr` under its `masstin` key when agentc00pr (the case workbench) made that file, `DIR/NAME.masstin` otherwise (`WS01.masstin.csv` -> `WS01.masstin`). It holds the parsers' record (`ingests`), the hunt's (`hunt`), the host map's facts (`hosts`) and what the window keeps (`views`, `story`, `notes`); the verdicts and notes of rows are not there, they are cells of the CSV. `masstin -a state -f timeline.csv` prints the file and one line a key; `--part NAME` writes that part as JSON to `-o FILE` (to the console without `-o`), `--part all` the whole. A file that is there and does not read is said with `E-VIEW-STATE-CORRUPT` and never written over. The codes are in docs/viewer.md.
+    State,
     /// Open the graph viewer (a window) on timeline CSVs (-f): the lateral-movement graph with its hunt states, filters, neighbourhoods, a replay in time order and the analyst's marks, written back into the CSV. Without -f it opens on a welcome, to open a timeline or ingest evidence (drop it on the window). --focus HOST opens on a host's neighbourhood; --start-time / --end-time bound the window.
     View,
 }
@@ -710,7 +741,7 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
 
     // the threads of this run: the flag, the environment, or the machine's
     // policy; the window keeps its normal priority, it is interactive
-    if config.action != ActionType::View && config.action != ActionType::Mark {
+    if config.action != ActionType::View && config.action != ActionType::Mark && config.action != ActionType::State {
         let asked = config.threads.or_else(|| std::env::var("MASSTIN_THREADS").ok().and_then(|s| s.trim().parse().ok()));
         let asked_images = config.parallel_images.or_else(|| std::env::var("MASSTIN_PARALLEL_IMAGES").ok().and_then(|s| s.trim().parse().ok()));
         let reads_images = matches!(config.action, ActionType::ParseImage | ActionType::ParseMassive)
@@ -945,6 +976,35 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
                 return Err(Box::from("this masstin was built without the `ui` feature: `-a mark` is not available"));
             }
         }
+        ActionType::State => {
+            for (k, f) in config.file.iter().enumerate() {
+                if !std::path::Path::new(f).is_file() {
+                    return Err(Box::from(format!("[E-VIEW-OPEN] state: {} is not there: name a timeline CSV with -f", f)));
+                }
+                match config.part.as_deref().map(str::trim) {
+                    None => {
+                        if k > 0 {
+                            println!();
+                        }
+                        println!("Timeline: {}", f);
+                        for l in crate::timeline_file::describe(f) {
+                            println!("{}", l);
+                        }
+                    }
+                    Some(part) => {
+                        let text = crate::timeline_file::part(f, part)?;
+                        match config.output.as_deref() {
+                            None => println!("{}", text),
+                            Some(_) if config.file.len() > 1 => return Err(Box::from(format!("[{}] state: --part with -o writes one file: give one timeline with -f", crate::timeline_file::E_PART))),
+                            Some(out) => {
+                                std::fs::write(out, format!("{}\n", text)).map_err(|e| format!("[{}] state: {} cannot be written: {}", crate::timeline_file::E_PART, out, e))?;
+                                crate::banner::print_phase_result(&format!("`{}` of {} written to {}", part, f, out));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         ActionType::View => {
             #[cfg(feature = "ui")]
             {
@@ -967,6 +1027,7 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
                     case: config.case.clone(),
                     filters: config.filter.clone(),
                     select: config.select.clone(),
+                    motion: config.motion,
                 };
                 crate::view::run(opts)?;
             }
@@ -1667,6 +1728,11 @@ fn validate_folders(config: &Cli) -> Result<(), String> {
         ActionType::Mark => {
             if config.file.is_empty() {
                 return Err(String::from("For mark you must specify the timeline CSV with -f (and the rows with --rows, and --verdict and/or --notes)."));
+            }
+        }
+        ActionType::State => {
+            if config.file.is_empty() {
+                return Err(String::from("For state you must specify the timeline CSV with -f (and, to write a part of what is kept, --part NAME and -o FILE)."));
             }
         }
         ActionType::HostMap => {

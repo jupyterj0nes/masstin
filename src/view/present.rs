@@ -5,7 +5,7 @@
 //! step lasts a chosen time (the same for all, or the real gap compressed)
 //! and may pause after itself; the analyst can override any step's
 //! duration, pause and caption, skip it or emphasise it. The story is
-//! saved next to the timeline as `<timeline>.story.json`.
+//! kept under `story` in the one file of the timeline or in the case (see `case`).
 //!
 //! Recording asks the window for a screenshot of every frame at a fixed
 //! rate, so what is written is exactly what was shown: GIF (animated),
@@ -251,17 +251,13 @@ impl Default for Story {
 }
 
 impl Story {
+    /// `timeline.csv` -> `timeline.story.json`: where older versions kept
+    /// the story of a timeline without a masstin file. Read once and taken
+    /// into the one file (`case::of_timeline`); never written now.
     pub fn path_for(first_csv: &str) -> PathBuf {
         let p = Path::new(first_csv);
         let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
         p.with_file_name(format!("{}.story.json", stem))
-    }
-    pub fn load(path: &Path) -> Story {
-        super::views::read_side_file(path).and_then(|s| super::views::parsed_or_set_aside(path, &s)).unwrap_or_default()
-    }
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        super::views::write_whole(path, &text)
     }
 }
 

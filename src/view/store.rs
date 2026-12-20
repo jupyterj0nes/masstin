@@ -888,9 +888,16 @@ fn rewrite_marked(path: &Path, tmp: &Path, lines: &HashSet<u32>, verdict_name: &
         rd.read_line(&mut header)?;
         let layout = Layout::of(&header).unwrap_or(Layout::V14);
         let header_has_q = csv_out::header_has_q(&header);
+        // each line ends as it ended in the file: a timeline with CRLF
+        // (written or saved on Windows) stays CRLF, one with LF stays LF
+        let ending = |whole: &str| -> String {
+            let end = &whole[whole.trim_end_matches(['\r', '\n']).len()..];
+            if end.contains('\n') { end.to_string() } else { "\n".to_string() }
+        };
+        let header_end = ending(&header);
         w.write_all(csv_out::HEADER.as_bytes())?;
-        w.write_all(b"\n")?;
-        let mut pos: u64 = csv_out::HEADER.len() as u64 + 1;
+        w.write_all(header_end.as_bytes())?;
+        let mut pos: u64 = (csv_out::HEADER.len() + header_end.len()) as u64;
         let mut buf = String::new();
         let mut line_no: u32 = 0;
         loop {
@@ -927,9 +934,11 @@ fn rewrite_marked(path: &Path, tmp: &Path, lines: &HashSet<u32>, verdict_name: &
                 let (v, n) = if lines.contains(&line_no) { (verdict_name, notes) } else { ("", "") };
                 format!("{}{}", base.join(","), csv_out::tail("", "", "", v, n))
             };
+            // (a last line that had no end is given the header's)
+            let end = if buf.ends_with('\n') { &buf[line.len()..] } else { header_end.as_str() };
             w.write_all(out.as_bytes())?;
-            w.write_all(b"\n")?;
-            pos += out.len() as u64 + 1;
+            w.write_all(end.as_bytes())?;
+            pos += (out.len() + end.len()) as u64;
             line_no += 1;
         }
         w.flush()?;

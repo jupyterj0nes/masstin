@@ -1,7 +1,7 @@
 //! Merging hosts: the analyst says that an address and a name (or two
 //! names) are one machine, the graph is read again with the two as one
 //! node and every connection follows. The CSV is not touched; the pairs
-//! live in `<timeline>.views.json` next to it and survive sessions.
+//! live in the one file of the timeline (key `views`) and survive sessions.
 
 use super::*;
 use crate::view::icons as ic;
