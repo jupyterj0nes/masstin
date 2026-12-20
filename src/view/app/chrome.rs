@@ -389,6 +389,10 @@ impl Viewer {
 
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
         theme::brand_line(ui);
+        // On a narrow window the bar keeps every button and gives up words:
+        // the three views are their icons (their names on hover), and under
+        // about a thousand the box that finds a host goes (Filters has it).
+        let (compact, tiny) = (ui.available_width() < TOOLBAR_COMPACT, ui.available_width() < TOOLBAR_TINY);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // the two faces of the same timeline: the picture and the rows
@@ -420,8 +424,8 @@ impl Viewer {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (v, label, icon) in [(View::Findings, "Findings", ic::FIRE), (View::All, "Everything", ic::GRAPH), (View::Around, "Neighbourhood", ic::CIRCLES_THREE_PLUS)] {
                     let on = self.draft.view == v;
-                    let b = egui::Button::new(egui::RichText::new(format!("{icon}  {label}")).color(if on { theme::ACCENT_INK } else { theme::TEXT })).fill(if on { theme::ACCENT } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(0.0, 24.0));
-                    if ui.add(b).clicked() && !on {
+                    let b = egui::Button::new(egui::RichText::new(if compact { icon.to_string() } else { format!("{icon}  {label}") }).color(if on { theme::ACCENT_INK } else { theme::TEXT })).fill(if on { theme::ACCENT } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(b).on_hover_text(label).clicked() && !on {
                         self.draft.view = v;
                         if v == View::Around && self.draft.around.trim().is_empty() {
                             self.show_filters = true;
@@ -433,54 +437,92 @@ impl Viewer {
                 }
             });
             ui.add_space(6.0);
-            // quick search: a host name, applied on Enter
-            let w = (ui.available_width() - 610.0).clamp(90.0, 360.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(format!("{}  find a host and open its neighbourhood", ic::MAGNIFYING_GLASS)).desired_width(w));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.quick.trim().is_empty() {
-                self.draft.view = View::Around;
-                self.draft.around = self.quick.trim().to_string();
-                self.requery(false);
-            }
-            ui.add_space(6.0);
-            if tool(ui, ic::CORNERS_OUT, "Fill the window: stretch the picture to its shape and frame it", false).clicked() {
-                self.layout.stop();
-                self.fill_pending = true;
-            }
-            if tool(ui, ic::SHUFFLE, "Lay out again", false).clicked() {
-                let f = self.draft.clone();
-                self.draft = f;
-                self.requery(true);
-            }
-            if tool(ui, ic::WAVEFORM, "Motion: dots along the connections that matter, the sheen on the hosts, pulses, glides. Where it may slow the window (a remote desktop, a view the safeguard turned down) masstin says so first and you decide", self.style.motion).clicked() {
-                if self.style.motion {
-                    self.style.motion = false;
-                    self.persist();
-                } else {
-                    self.ask_costly(safeguard::Costly::Motion);
+            if !tiny {
+                // quick search: a host name, applied on Enter
+                // (the box gives way first: what is kept free after it is the room
+                // of the seven tools and of the buttons at the right end; it kept
+                // 610 and they take some 700: on a window 1280 wide the tools were drawn
+                // over the buttons)
+                let w = (ui.available_width() - (TOOLBAR_RIGHT + 7.0 * TOOLBAR_TOOL + 12.0)).clamp(90.0, 360.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(format!("{}  find a host and open its neighbourhood", ic::MAGNIFYING_GLASS)).desired_width(w));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.quick.trim().is_empty() {
+                    self.draft.view = View::Around;
+                    self.draft.around = self.quick.trim().to_string();
+                    self.requery(false);
                 }
             }
-            if tool(ui, ic::HEXAGON, "Shapes by role: hexagon domain controller, square server, circle workstation, diamond external", self.style.shapes_by_role).clicked() {
-                self.style.shapes_by_role = !self.style.shapes_by_role;
-                self.persist();
+            ui.add_space(6.0);
+            // The tools of the picture, as many as the bar has room for before
+            // the buttons at its right end; the rest wait in a menu at their
+            // side. On a window 1280 wide they were drawn over those buttons.
+            let tools: [(usize, &str, &str, &str, bool); 7] = [
+                (0, ic::CORNERS_OUT, "Fill the window", "Fill the window: stretch the picture to its shape and frame it", false),
+                (1, ic::SHUFFLE, "Lay out again", "Lay out again", false),
+                (2, ic::WAVEFORM, "Motion", "Motion: dots along the connections that matter, the sheen on the hosts, pulses, glides. Where it may slow the window (a remote desktop, a view the safeguard turned down) masstin says so first and you decide", self.style.motion),
+                (3, ic::HEXAGON, "Shapes by role", "Shapes by role: hexagon domain controller, square server, circle workstation, diamond external", self.style.shapes_by_role),
+                (4, ic::TAG, "Style…", "Style: mode, sizes, names, connections, canvas", self.show_labels),
+                (5, ic::WIFI_HIGH, "Subnet regions", "Subnet regions: hosts grouped by where they sit on the network", self.style.show_subnets),
+                (6, ic::PALETTE, "Style rules…", "Style rules", self.show_rules),
+            ];
+            let fit = tools_that_fit(ui.available_width(), tools.len());
+            let mut hit: Option<usize> = None;
+            for (k, icon, _, tip, on) in tools.iter().take(fit) {
+                if tool(ui, icon, tip, *on).clicked() {
+                    hit = Some(*k);
+                }
             }
-            if tool(ui, ic::TAG, "Style: mode, sizes, names, connections, canvas", self.show_labels).clicked() {
-                self.show_labels = !self.show_labels;
+            if fit < tools.len() {
+                ui.menu_button(egui::RichText::new(ic::CARET_DOWN).size(14.0), |ui| {
+                    ui.set_min_width(220.0);
+                    for (k, icon, name, tip, on) in tools.iter().skip(fit) {
+                        if icon_button(ui, icon, &if *on { format!("{}  (on)", name) } else { name.to_string() }).on_hover_text(*tip).clicked() {
+                            hit = Some(*k);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("More tools of the picture: the ones the bar has no room for at this width");
             }
-            if tool(ui, ic::WIFI_HIGH, "Subnet regions: hosts grouped by where they sit on the network", self.style.show_subnets).clicked() {
-                self.style.show_subnets = !self.style.show_subnets;
-                self.persist();
-                self.compute_subnets();
-                self.layout.reheat(0.5);
-            }
-            if tool(ui, ic::PALETTE, "Style rules", self.show_rules).clicked() {
-                self.show_rules = !self.show_rules;
+            match hit {
+                Some(0) => {
+                    self.layout.stop();
+                    self.fill_pending = true;
+                }
+                Some(1) => {
+                    let f = self.draft.clone();
+                    self.draft = f;
+                    self.requery(true);
+                }
+                Some(2) => {
+                    if self.style.motion {
+                        self.style.motion = false;
+                        self.persist();
+                    } else {
+                        self.ask_costly(safeguard::Costly::Motion);
+                    }
+                }
+                Some(3) => {
+                    self.style.shapes_by_role = !self.style.shapes_by_role;
+                    self.persist();
+                }
+                Some(4) => self.show_labels = !self.show_labels,
+                Some(5) => {
+                    self.style.show_subnets = !self.style.show_subnets;
+                    self.persist();
+                    self.compute_subnets();
+                    self.layout.reheat(0.5);
+                }
+                Some(6) => self.show_rules = !self.show_rules,
+                _ => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if tool(ui, ic::SIDEBAR_SIMPLE, "Inspector", self.show_inspector).clicked() {
                     self.show_inspector = !self.show_inspector;
                 }
-                if tool(ui, ic::PULSE, "Frame budget (F1)", self.hud).clicked() {
+                // (on the narrowest window the frame budget is its key alone)
+                if !tiny && tool(ui, ic::PULSE, "Frame budget (F1)", self.hud).clicked() {
                     self.hud = !self.hud;
                 }
                 ui.add_space(4.0);
@@ -1244,12 +1286,19 @@ impl Viewer {
     // ───────────────────────── status line ─────────────────────────
 
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // The figures at the right end first, then what happened in the room
+        // that is left, cut with its «…» when it is longer (the whole of it
+        // on hover): a long sentence was drawn over the figures.
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&self.status).color(if self.graph.truncated { CANDIDATE } else { theme::MUTED }).size(12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("{:.0} %", self.zoom * 100.0)).color(theme::DIM).size(12.0));
                 self.safeguard_chip(ui);
                 ui.label(egui::RichText::new(format!("{} rows · {} edges · {} hosts · {} accounts · {} → {}", self.store.rows_total, self.store.edges.len(), self.store.hosts.len(), self.store.users.len(), &fmt_time(self.store.t_min)[..10], &fmt_time(self.store.t_max)[..10])).color(theme::DIM).size(12.0));
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let failed = crate::view::codes::of(&self.status).is_some();
+                    ui.add(egui::Label::new(egui::RichText::new(&self.status).color(if failed || self.graph.truncated { CANDIDATE } else { theme::MUTED }).size(12.0)).truncate());
+                });
             });
         });
     }
@@ -1718,6 +1767,28 @@ impl Viewer {
         if done || !open {
             self.confirm_delete = None;
         }
+    }
+}
+
+/// The room the buttons at the right end of the toolbar take (Questions,
+/// Paths, Ingest, Hunt, agentc00pr, the frame budget, the inspector).
+const TOOLBAR_RIGHT: f32 = 452.0;
+/// Under this width of bar the three views are shown as icons alone, and
+/// under the second the box that finds a host is left out.
+const TOOLBAR_COMPACT: f32 = 1230.0;
+const TOOLBAR_TINY: f32 = 1010.0;
+/// The room one tool of the picture takes on the bar, with its gap.
+const TOOLBAR_TOOL: f32 = 36.0;
+
+/// How many of the picture's `n` tools fit on the toolbar with `room` left
+/// on it, the buttons at its right end counted: all of them, or as many as
+/// fit beside the menu that holds the rest (which takes a place itself).
+pub(super) fn tools_that_fit(room: f32, n: usize) -> usize {
+    let places = ((room - TOOLBAR_RIGHT) / TOOLBAR_TOOL).floor().max(0.0) as usize;
+    if places >= n {
+        n
+    } else {
+        places.saturating_sub(1)
     }
 }
 

@@ -27,6 +27,8 @@ mod viewers;
 mod when;
 mod loading;
 mod safeguard;
+#[cfg(test)]
+mod headless;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -436,8 +438,35 @@ pub struct Viewer {
     table_open_whole: bool,
     /// the programs a timeline opens in, found on first use
     viewer_apps: Option<Vec<viewers::ViewerApp>>,
-    table_raw_rows: Vec<(u16, u32)>,
+    table_raw_rows: std::rc::Rc<Vec<(u16, u32)>>,
+    /// the highest line among the rows shown: what the margin is as wide as
+    table_raw_longest: u32,
     table_raw_key: (String, usize, usize, u64),
+    /// Timeline mode: the row whose detail the side panel shows, with what
+    /// is being written on it
+    row_panel: Option<table::RowPanel>,
+    /// a verdict chosen or a note typed on a row and not written yet, by
+    /// row: it comes back when the row is picked again
+    row_drafts: HashMap<(u16, u32), (Option<u8>, String)>,
+    /// where the rows of the timeline were scrolled to at the last frame,
+    /// and the height of them in sight
+    table_view: (f32, f32),
+    /// the row picked is to be brought into sight at the next frame
+    table_reveal: bool,
+    /// a row of the store (its edge) to its connection in the graph, made
+    /// when first asked and forgotten when the graph changes
+    row_edge_map: Option<HashMap<u32, u32>>,
+    /// the timeline changed on disk since it was read, and when that was
+    /// last looked at
+    stale: bool,
+    stale_checked: std::time::Instant,
+    /// the row of a connection's list opened in full in the inspector,
+    /// with its 19 columns
+    edge_row_open: Option<((u16, u32), Vec<String>)>,
+    /// a text box had the keys at the frame before (what Esc is about then)
+    keys_in_box: bool,
+    /// the row just opened in the inspector is to be brought into sight
+    edge_row_fresh: bool,
     table_raw_cache: HashMap<(u16, u32), Vec<String>>,
     /// timelines opened lately, for the welcome and the menu
     recent: Vec<String>,
@@ -564,18 +593,18 @@ pub(crate) struct EventCond {
 pub(crate) fn parse_event(text: &str) -> Result<EventCond, String> {
     let p: Vec<&str> = text.split(',').map(str::trim).collect();
     if p.len() != 4 {
-        return Err(format!("--event {}: four fields, TIME,USER,ORIGIN,DESTINATION (an empty one is not asked about)", text));
+        return Err(crate::view::codes::msg(crate::view::codes::EVENT_OPTION, format!("--event {}: four fields, TIME,USER,ORIGIN,DESTINATION (an empty one is not asked about)", text)));
     }
     let mut c = EventCond { user: p[1].to_uppercase(), origin: p[2].to_uppercase(), destination: p[3].to_uppercase(), ..EventCond::default() };
     if !p[0].is_empty() {
-        let t = crate::graph_hunt_common::parse_ts(p[0]).ok_or_else(|| format!("--event {}: `{}` is not a time (YYYY-MM-DD HH:MM:SS, UTC)", text, p[0]))?;
+        let t = crate::graph_hunt_common::parse_ts(p[0]).ok_or_else(|| crate::view::codes::msg(crate::view::codes::EVENT_OPTION, format!("--event {}: `{}` is not a time (YYYY-MM-DD HH:MM:SS, UTC)", text, p[0])))?;
         c.t = Some(t.and_utc().timestamp());
         if let Some(rest) = p[0].get(19..).and_then(|r| r.strip_prefix('.')) {
             c.fraction = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>().trim_end_matches('0').to_string();
         }
     }
     if c.t.is_none() && c.user.is_empty() && c.origin.is_empty() && c.destination.is_empty() {
-        return Err(format!("--event {}: every field is empty", text));
+        return Err(crate::view::codes::msg(crate::view::codes::EVENT_OPTION, format!("--event {}: every field is empty", text)));
     }
     Ok(c)
 }
@@ -591,6 +620,21 @@ pub(crate) fn host_answers(names: &[String], asked: &str) -> bool {
     })
 }
 
+/// `--filter` as the command line gives it: is it a filter of the timeline?
+pub(crate) fn check_filter(text: &str) -> Result<(), String> {
+    table::RowFilter::parse_strict(text).map(|_| ())
+}
+
+/// `--event` as the command line gives it: does it name an event?
+pub(crate) fn check_event(text: &str) -> Result<(), String> {
+    parse_event(text).map(|_| ())
+}
+
+/// `--select` as the command line gives it: does it name a row?
+pub(crate) fn check_select(text: &str) -> Result<(), String> {
+    table::parse_select(text).map(|_| ())
+}
+
 /// `12,57,2:301`: rows by their line in the file (1 is the header, so the
 /// first row is 2), of the first timeline or, with `N:`, of the N-th.
 pub(crate) fn parse_rows(text: &str) -> Result<Vec<(u16, u32)>, String> {
@@ -602,11 +646,11 @@ pub(crate) fn parse_rows(text: &str) -> Result<Vec<(u16, u32)>, String> {
         };
         match (file, line.parse::<u32>().ok().filter(|l| *l >= 2)) {
             (Some(f), Some(l)) => out.push((f - 1, l - 2)),
-            _ => return Err(format!("--rows {}: `{}` is not a line of a timeline (LINE, or FILE:LINE; the header is line 1, the first row 2)", text, part)),
+            _ => return Err(crate::view::codes::msg(crate::view::codes::ROWS_OPTION, format!("--rows {}: `{}` is not a line of a timeline (LINE, or FILE:LINE; the header is line 1, the first row 2)", text, part))),
         }
     }
     if out.is_empty() {
-        return Err("--rows: no line given".to_string());
+        return Err(crate::view::codes::msg(crate::view::codes::ROWS_OPTION, "--rows: no line given"));
     }
     Ok(out)
 }
@@ -1271,8 +1315,19 @@ impl Viewer {
             table_multi: std::collections::BTreeSet::new(),
             table_open_whole: false,
             viewer_apps: None,
-            table_raw_rows: Vec::new(),
+            table_raw_rows: std::rc::Rc::new(Vec::new()),
+            table_raw_longest: 0,
             table_raw_key: (String::new(), usize::MAX, 0, 0),
+            row_panel: None,
+            row_drafts: HashMap::new(),
+            table_view: (0.0, 0.0),
+            table_reveal: false,
+            row_edge_map: None,
+            stale: false,
+            stale_checked: std::time::Instant::now(),
+            edge_row_open: None,
+            keys_in_box: false,
+            edge_row_fresh: false,
             table_raw_cache: HashMap::new(),
             recent: ingest::load_recent(),
             show_help: false,
@@ -1341,6 +1396,20 @@ impl Viewer {
             show_last_log: false,
         };
         v.requery(true);
+        // `--filter` and `--select`: the window opens in Timeline mode,
+        // narrowed, on a row (both were checked before the window opened)
+        for f in &opts.filters {
+            if let Ok(f) = table::RowFilter::parse_strict(f) {
+                v.add_table_filter(f);
+                v.show_table = true;
+            }
+        }
+        if let Some(s) = &opts.select {
+            match table::parse_select(s) {
+                Ok(row) => v.select_row_at_start(row),
+                Err(e) => v.status = e,
+            }
+        }
         // `--rows`: the window opens on exactly those rows
         if let Some(r) = &opts.rows {
             match parse_rows(r) {
@@ -1358,6 +1427,7 @@ impl Viewer {
     // ───────────────────────── queries & layout ─────────────────────────
 
     fn requery(&mut self, fresh_layout: bool) {
+        self.row_edge_map = None;
         self.filter = self.draft.clone();
         if self.filter.view == View::Around && self.filter.around.trim().is_empty() {
             self.status = "Neighbourhood: name a host (or several) to expand around.".into();
@@ -1923,8 +1993,8 @@ impl Viewer {
     fn mark_rows(&mut self, edge: usize, rows: &[(u16, u32)], verdict: u8) {
         // a hunt under way is rewriting these same files: a mark written now
         // would be lost when the hunt replaces them, or the other way round
-        if self.job.as_ref().map_or(false, |j| j.kind == tasks::JobKind::Hunt && j.done.is_none()) {
-            self.mark_msg = "A hunt is writing this timeline: mark it when the hunt ends".to_string();
+        if let Some(why) = self.marks_blocked() {
+            self.mark_msg = why;
             self.status = self.mark_msg.clone();
             return;
         }
@@ -2036,6 +2106,11 @@ impl Viewer {
                     ("time strip: drag a handle", "narrow the window"),
                     ("time strip: drag elsewhere", "scrub the replay"),
                     ("time strip: double-click", "the whole timeline again"),
+                    ("Timeline: ↓ ↑ or J K", "the next row, the one before (Shift: pick as far as there)"),
+                    ("Timeline: Page Down / Page Up", "a screen of rows"),
+                    ("Timeline: Home / End", "the first row, the last"),
+                    ("Timeline: Enter", "the row's panel, if it was closed"),
+                    ("Esc", "closes the dialog on top; with none open, lets the picked row go"),
                     ("F1", "frame budget"),
                     ("Present: Space / ← → / Home / Esc", "pause, step, restart, leave"),
                 ] {
@@ -2356,9 +2431,39 @@ impl Viewer {
                 return;
             }
         }
+        // The row of the list that was clicked, whole: every column with its
+        // value complete, until another is clicked or it is closed. (The list
+        // cuts the detail and the notes to fit; they were only read whole in
+        // the note that comes up while the pointer is held over them.)
+        let mut open_row: Option<(u16, u32)> = None;
+        let mut close_row = false;
+        let mut row_filter: Option<table::RowFilter> = None;
+        let mut row_copied: Option<String> = None;
+        if let Some((open, fields)) = self.edge_row_open.as_ref().filter(|(open, _)| self.rows.as_ref().is_some_and(|(_, rows, _)| rows.iter().any(|r| (r.file, r.line) == *open))) {
+            let card = egui::Frame::new().fill(theme::PANEL_2).stroke(Stroke::new(1.0, theme::BORDER_2)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(theme::semibold(format!("Line {}", open.1 + 2), 13.0).color(TEXT)).on_hover_text("The row's line in its file (1 is the header)");
+                    ui.label(egui::RichText::new("the row, whole").color(theme::DIM).small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new(super::icons::X).size(12.0)).frame(false)).on_hover_text("Close the row").clicked() {
+                            close_row = true;
+                        }
+                    });
+                });
+                let names: Vec<&str> = crate::csv_out::HEADER.split(',').collect();
+                row_filter = table::fields_block(ui, "edge-row", &names, fields, &mut row_copied);
+            });
+            // opened from the list below it: brought to where the eyes are
+            if std::mem::take(&mut self.edge_row_fresh) {
+                card.response.scroll_to_me(Some(egui::Align::TOP));
+            }
+            ui.add_space(6.0);
+        }
         if let Some((_, rows, total)) = &self.rows {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("ROWS {}", if *total > rows.len() { format!("(first {} of {})", rows.len(), total) } else { total.to_string() })).small().color(MUTED));
+                ui.label(egui::RichText::new("· click a row's time to read it whole").small().color(theme::DIM));
                 if rows.len() > 1 {
                     ui.label(egui::RichText::new("· tick the ones to mark:").small().color(theme::DIM));
                     if ui.small_button("all").on_hover_text("Tick every one").clicked() {
@@ -2382,7 +2487,10 @@ impl Viewer {
                         } else {
                             ui.label("");
                         }
-                        ui.label(egui::RichText::new(&r.t).monospace().small());
+                        let is_open = self.edge_row_open.as_ref().is_some_and(|(o, _)| *o == (r.file, r.line));
+                        if ui.add(egui::Label::new(egui::RichText::new(&r.t).monospace().small().color(if is_open { ACCENT } else { TEXT })).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click: the row whole, above this list, until you close it").clicked() {
+                            open_row = Some((r.file, r.line));
+                        }
                         ui.label(egui::RichText::new(f(3)).small());
                         ui.label(egui::RichText::new(f(4)).small());
                         ui.label(egui::RichText::new(f(5)).small());
@@ -2401,6 +2509,37 @@ impl Viewer {
                     }
                 });
             });
+        }
+        if close_row {
+            self.edge_row_open = None;
+        }
+        if let Some(row) = open_row {
+            self.open_edge_row(row);
+        }
+        if let Some(text) = row_copied {
+            self.status = format!("Copied: {}", text.chars().take(80).collect::<String>());
+            ui.ctx().copy_text(text);
+        }
+        if let Some(f) = row_filter {
+            // a filter by a value of the row: the timeline, narrowed by it
+            self.add_table_filter(f);
+            self.show_table = true;
+        }
+    }
+
+    /// A row of a connection's list, opened whole in the inspector (a click
+    /// on the one open closes it).
+    fn open_edge_row(&mut self, row: (u16, u32)) {
+        if self.edge_row_open.as_ref().is_some_and(|(o, _)| *o == row) {
+            self.edge_row_open = None;
+            return;
+        }
+        match self.store.raw_row(row.0, row.1) {
+            Ok(fields) => {
+                self.edge_row_open = Some((row, fields));
+                self.edge_row_fresh = true;
+            }
+            Err(e) => self.status = crate::view::codes::msg(crate::view::codes::ROW_READ, format!("line {} cannot be read from its file: {}", row.1 + 2, e)),
         }
     }
 
@@ -6520,6 +6659,8 @@ impl Viewer {
         }
         self.watch_frame_cost(dt);
         self.watch_safeguard();
+        self.watch_files(&ctx);
+        self.escape_key(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.hud = !self.hud;
         }
@@ -6613,12 +6754,16 @@ impl Viewer {
         let bar = |fill: Color32, m: egui::Margin| egui::Frame::new().fill(fill).inner_margin(m);
         egui::Panel::top("menu").frame(bar(theme::PANEL, egui::Margin::symmetric(6, 3))).show_separator_line(false).show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar").frame(bar(theme::PANEL, egui::Margin::symmetric(10, 6))).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
+        if self.stale {
+            egui::Panel::top("stale").frame(bar(theme::PANEL_2, egui::Margin::symmetric(12, 5))).show_separator_line(false).show(ui, |ui| self.stale_bar(ui));
+        }
         // Timeline mode: the rows of the CSV take the centre; what belongs
         // to the picture (its filters, the time strip, the legend) waits
         if self.show_table {
             egui::Panel::bottom("status").frame(bar(theme::PANEL, egui::Margin::symmetric(12, 4))).show_separator_line(false).show(ui, |ui| self.status_bar(ui));
+            self.timeline_keys(&ctx);
             if self.show_inspector && self.table_sel.is_some() {
-                egui::Panel::right("inspector").default_size(400.0).resizable(true).frame(bar(theme::PANEL, egui::Margin::same(14))).show(ui, |ui| self.inspector(ui));
+                egui::Panel::right("inspector").default_size(430.0).resizable(true).frame(bar(theme::PANEL, egui::Margin::same(14))).show(ui, |ui| self.row_panel(ui));
             }
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| self.timeline_view(ui));
         } else {

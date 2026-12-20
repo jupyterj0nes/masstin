@@ -457,6 +457,46 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     events_file: Option<String>,
 
+    /// For `view`: open in Timeline mode (the rows of the CSV, in its own
+    /// columns) with this filter on them, as the window's own filter box
+    /// adds it. `+TEXT` keeps the rows that hold the text in any column
+    /// (the `+` may be left out), `-TEXT` leaves them out; `+COLUMN:TEXT`
+    /// and `-COLUMN:TEXT` look in one column, named as the file's header
+    /// names it (`--filter +target_user_name:alice --filter
+    /// -event_type:LOGOFF`); `+COLUMN:` with no text is "the column is
+    /// empty". Any case. Repeat the option: a row is shown when it passes
+    /// every filter. A text that has a colon after a word is written
+    /// `any:TEXT` (`--filter any:http://x`), so that a mistyped column name
+    /// is said (`E-VIEW-FILTER`) and not looked for as a text. A filter
+    /// that starts with `-` is given as `--filter=-TEXT`.
+    #[arg(long = "filter", value_name = "+COLUMN:TEXT", allow_hyphen_values = true)]
+    filter: Vec<String>,
+
+    /// For `view`: open in Timeline mode on this row, picked, with its
+    /// detail in the side panel: its 19 columns whole, the hunt's reasons,
+    /// its verdict and its notes. The row is given by its line in the
+    /// file, as an editor numbers it (the header is line 1, the first row
+    /// 2): `--select 57`; with several timelines `N:LINE` is a line of the
+    /// N-th `-f` (`--select 2:57`). A line the timeline does not have is
+    /// said (`E-VIEW-SELECT`) and no window opens.
+    #[arg(long, value_name = "LINE")]
+    select: Option<String>,
+
+    /// For `mark`: the verdict to write on the rows `--rows` names:
+    /// `suspicious`, `confirmed`, `benign`, or `none` to take the verdict
+    /// off. Left out, each row keeps the verdict it has (then `--notes`
+    /// must be given). It is what the window's verdict buttons write.
+    #[arg(long, value_name = "WORD")]
+    verdict: Option<String>,
+
+    /// For `mark`: the notes to write on the rows `--rows` names, in the
+    /// timeline's `notes` column. An empty text (`--notes ""`) takes the
+    /// notes off. Left out, each row keeps the notes it has (then
+    /// `--verdict` must be given). A note is one line: a line break in it
+    /// is refused (`E-VIEW-MARK-NOTE`).
+    #[arg(long, value_name = "TEXT")]
+    notes: Option<String>,
+
     /// For `view`: what draws the window, `glow` (OpenGL, a GPU) or
     /// `software` (masstin's own CPU rasteriser). Left out, it is picked by
     /// itself: software over a remote desktop or without a GPU driver on
@@ -587,6 +627,8 @@ enum ActionType {
     /// Whose address is it: the table of the addresses of masstin timelines (-f) and the host each is, with the evidence: `own` (the machine's own network configuration: the SYSTEM hive of a triage, loose or in a zip) and `locator` (the domain controller a machine found and bound to, by name and address: Group Policy 5308), both kept in `<name>.masstin` when the evidence was parsed; `machine-account` (the computer account NAME$ authenticated from the address); `declared` (the name the client gave in the event that has its address); `same-login` (the statistical test). Each address says at which level it is merged without asking (strict, standard, broad: see --merge-hosts), or why it is left to you (several names at it, its host at two addresses in the same period, nothing says whose it is), and how many rows have it as their origin. -o writes the table as CSV. Nothing is changed in the timelines.
     #[value(alias = "hosts")]
     HostMap,
+    /// Write a verdict and notes on rows of a timeline (-f), from a console: what the window's Mark does, without the window. `--rows LINE,LINE` names the rows by their line in the file (the header is line 1, the first row 2; `N:LINE` with several -f), `--verdict suspicious|confirmed|benign|none` and `--notes TEXT` say what to write; one of the two is enough, and the one left out is kept as each row has it. The timeline is written again whole into a file next to it and put in its place only when that worked, so a failure leaves it as it was. Nothing is written when a row is not in the file (E-VIEW-ROW-GONE), when the verdict is not one of the four (E-VIEW-MARK-VERDICT) or when the file is not a masstin timeline (E-VIEW-NOT-TIMELINE). The codes are in docs/viewer.md.
+    Mark,
     /// Open the graph viewer (a window) on timeline CSVs (-f): the lateral-movement graph with its hunt states, filters, neighbourhoods, a replay in time order and the analyst's marks, written back into the CSV. Without -f it opens on a welcome, to open a timeline or ingest evidence (drop it on the window). --focus HOST opens on a host's neighbourhood; --start-time / --end-time bound the window.
     View,
 }
@@ -668,7 +710,7 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
 
     // the threads of this run: the flag, the environment, or the machine's
     // policy; the window keeps its normal priority, it is interactive
-    if config.action != ActionType::View {
+    if config.action != ActionType::View && config.action != ActionType::Mark {
         let asked = config.threads.or_else(|| std::env::var("MASSTIN_THREADS").ok().and_then(|s| s.trim().parse().ok()));
         let asked_images = config.parallel_images.or_else(|| std::env::var("MASSTIN_PARALLEL_IMAGES").ok().and_then(|s| s.trim().parse().ok()));
         let reads_images = matches!(config.action, ActionType::ParseImage | ActionType::ParseMassive)
@@ -891,6 +933,18 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
             )
             .await;
         }
+        ActionType::Mark => {
+            #[cfg(feature = "ui")]
+            {
+                crate::banner::print_phase("1", "1", "Marking rows of the timeline");
+                let said = crate::view::mark_rows(&config.file, config.rows.as_deref().unwrap_or(""), config.verdict.as_deref(), config.notes.as_deref())?;
+                crate::banner::print_phase_result(&said);
+            }
+            #[cfg(not(feature = "ui"))]
+            {
+                return Err(Box::from("this masstin was built without the `ui` feature: `-a mark` is not available"));
+            }
+        }
         ActionType::View => {
             #[cfg(feature = "ui")]
             {
@@ -911,6 +965,8 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
                     end: config.end_time.clone(),
                     renderer: config.renderer.clone(),
                     case: config.case.clone(),
+                    filters: config.filter.clone(),
+                    select: config.select.clone(),
                 };
                 crate::view::run(opts)?;
             }
@@ -1607,6 +1663,11 @@ fn validate_folders(config: &Cli) -> Result<(), String> {
         }
         ActionType::View => {
             // no -f: the window opens on its welcome, to open or ingest one
+        }
+        ActionType::Mark => {
+            if config.file.is_empty() {
+                return Err(String::from("For mark you must specify the timeline CSV with -f (and the rows with --rows, and --verdict and/or --notes)."));
+            }
         }
         ActionType::HostMap => {
             if config.file.is_empty() {

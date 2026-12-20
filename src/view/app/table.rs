@@ -12,6 +12,9 @@ use crate::view::theme::icon_button;
 
 /// The file's own columns, as `csv_out::HEADER` names them, and their widths.
 const RAW_WIDTHS: [f32; 19] = [210.0, 170.0, 140.0, 64.0, 74.0, 150.0, 130.0, 150.0, 120.0, 140.0, 130.0, 100.0, 260.0, 320.0, 92.0, 76.0, 280.0, 80.0, 200.0];
+/// The room the buttons at the end of the timeline's bar take (Open in, the
+/// size of the text, Columns, the folder), at most.
+const TOOLS_WIDTH: f32 = 420.0;
 /// The margin with the row's line in its file: the window's, not a column.
 const GUTTER: f32 = 62.0;
 
@@ -67,15 +70,24 @@ impl TableLook {
         l
     }
 
-    pub fn save(&self) {
-        if let Some(p) = Self::path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(s) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(p, s);
-            }
+    /// Keep the look in the window's own settings. A look that cannot be
+    /// kept is said (`E-VIEW-SETTINGS`): it was lost without a word, and
+    /// the widths set by hand were gone at the next start.
+    pub fn save(&self) -> Result<(), String> {
+        match Self::path() {
+            Some(p) => self.save_to(&p),
+            None => Err(crate::view::codes::msg(crate::view::codes::SETTINGS, "the look of the timeline (text size, widths, hidden columns) cannot be kept: this system gives no settings folder (no HOME, no APPDATA)")),
         }
+    }
+
+    /// The same into a file: written whole next to it and put in its place.
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let cannot = |e: std::io::Error| crate::view::codes::msg(crate::view::codes::SETTINGS, format!("the look of the timeline (text size, widths, hidden columns) cannot be kept in {}: {}. It stays as it is until the window closes", path.display(), e));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(cannot)?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| cannot(std::io::Error::other(e)))?;
+        crate::view::views::write_whole(path, &text).map_err(cannot)
     }
 
     pub fn set_font(&mut self, size: f32) {
@@ -234,6 +246,36 @@ impl RowFilter {
         }
     }
 
+    /// The same for the command line (`--filter`), where a typing mistake
+    /// must be said and not read as a text to look for: the part before a
+    /// colon, when it is a word, has to be a column of the timeline or
+    /// `any` (`any:http://x` looks for a text that has a colon in it).
+    pub fn parse_strict(s: &str) -> Result<RowFilter, String> {
+        use crate::view::codes;
+        let t = s.trim();
+        let (negate, rest) = match t.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, t.strip_prefix('+').unwrap_or(t)),
+        };
+        if rest.trim().is_empty() {
+            return Err(codes::msg(codes::FILTER_OPTION, format!("--filter `{}`: no text. A filter is +TEXT (rows that hold it), -TEXT (rows that do not), or +COLUMN:TEXT / -COLUMN:TEXT for one column", s)));
+        }
+        if let Some((c, text)) = rest.split_once(':') {
+            let word = c.trim();
+            if word.eq_ignore_ascii_case("any") {
+                if text.trim().is_empty() {
+                    return Err(codes::msg(codes::FILTER_OPTION, format!("--filter `{}`: no text after any:", s)));
+                }
+                return Ok(RowFilter::new(None, text, negate));
+            }
+            let is_word = !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '_');
+            if is_word && column_named(word).is_none() {
+                return Err(codes::msg(codes::FILTER_OPTION, format!("--filter `{}`: `{}` is not a column of the timeline. The columns: {}. For a text with a colon in any column: any:{}", s, word, crate::csv_out::HEADER, rest)));
+            }
+        }
+        RowFilter::parse(t).ok_or_else(|| codes::msg(codes::FILTER_OPTION, format!("--filter `{}`: no text", s)))
+    }
+
     /// The filter in words, for its chip.
     pub fn label(&self) -> String {
         let cols = raw_columns();
@@ -272,6 +314,100 @@ pub(super) fn row_passes(text: &str, find: &str, filters: &[RowFilter]) -> bool 
     let mut fields: Vec<std::borrow::Cow<str>> = Vec::with_capacity(20);
     crate::graph_hunt_common::engine::split_csv_into(&lower, &mut fields);
     filters.iter().all(|f| f.passes(&lower, &fields))
+}
+
+/// The name a row of the timeline is drawn under: the same from frame to
+/// frame, wherever the row is on screen.
+pub(super) fn row_id(row: (u16, u32)) -> egui::Id {
+    egui::Id::new(("timeline-row", row.0, row.1))
+}
+
+/// Where the rows must be scrolled to for row `idx` to be whole in sight,
+/// when they are at `offset` and `height` of them shows: None when it
+/// already is. The least move: a row above comes to the top, one below to
+/// the bottom. Before the first frame (no height yet) the row goes near
+/// the top.
+pub(super) fn reveal_offset(idx: usize, row_h: f32, offset: f32, height: f32) -> Option<f32> {
+    let top = idx as f32 * row_h;
+    if height <= row_h {
+        return Some((top - 3.0 * row_h).max(0.0));
+    }
+    if top < offset {
+        Some(top)
+    } else if top + row_h > offset + height {
+        Some(top + row_h - height)
+    } else {
+        None
+    }
+}
+
+/// `--select`: a row by its line in the file, `LINE` or `FILE:LINE` (the
+/// header is line 1, the first row 2), as `--rows` names them, but one.
+pub(crate) fn parse_select(text: &str) -> Result<(u16, u32), String> {
+    use crate::view::codes;
+    let t = text.trim();
+    let (file, line) = match t.split_once(':') {
+        Some((f, l)) => (f.trim().parse::<u16>().ok().filter(|f| *f >= 1), l.trim()),
+        None => (Some(1), t),
+    };
+    match (file, line.parse::<u32>().ok().filter(|l| *l >= 2)) {
+        (Some(f), Some(l)) => Ok((f - 1, l - 2)),
+        _ => Err(codes::msg(codes::SELECT_OPTION, format!("--select {}: not a row of a timeline. It is one line of the file, LINE or FILE:LINE (the header is line 1, the first row 2): --select 57, or --select 2:57 for the second -f", text))),
+    }
+}
+
+/// How a step of the keys moves the row picked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RowStep {
+    By(i64),
+    First,
+    Last,
+}
+
+/// The row a step of the keys picks, among `n` rows shown: from the one
+/// picked (`at`), or with none picked from the first in sight (`top`).
+/// It stops at the ends; None when there is no row.
+pub(super) fn step_row(n: usize, at: Option<usize>, top: usize, step: RowStep) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let last = n - 1;
+    Some(match (step, at) {
+        (RowStep::First, _) => 0,
+        (RowStep::Last, _) => last,
+        (RowStep::By(_), None) => top.min(last),
+        (RowStep::By(d), Some(i)) => (i as i64 + d).clamp(0, last as i64) as usize,
+    })
+}
+
+/// The detail of the row picked in the timeline: its 19 columns as the
+/// file has them, and what the analyst is writing on it. It is of the row
+/// until another is picked: nothing has to be held, hovered or kept open
+/// for it to stay.
+pub(super) struct RowPanel {
+    pub row: (u16, u32),
+    /// the 19 columns; empty when the row could not be read
+    pub fields: Vec<String>,
+    /// a verdict chosen and not written yet
+    pub pending: Option<u8>,
+    /// the notes box, and the notes the file has
+    pub notes: String,
+    pub notes_saved: String,
+    /// what came of the last writing, or of reading the row; and whether it failed
+    pub msg: String,
+    pub failed: bool,
+}
+
+impl RowPanel {
+    /// The verdict the file has on the row.
+    pub fn verdict(&self) -> u8 {
+        self.fields.get(17).map_or(0, |v| crate::view::store::verdict_code(v.trim()))
+    }
+
+    /// Something chosen or typed that the file does not have yet.
+    pub fn dirty(&self) -> bool {
+        self.pending.is_some_and(|v| v != self.verdict()) || self.notes.trim() != self.notes_saved.trim()
+    }
 }
 
 /// The rows the table is narrowed to: those of a connection or of a host.
@@ -408,7 +544,7 @@ impl Viewer {
 
     /// The rows shown (file, row): every row of the open files, or the
     /// rows the table is narrowed to, that hold the find box; cached.
-    fn table_raw_rows(&mut self) -> &[(u16, u32)] {
+    pub(super) fn table_raw_rows(&mut self) -> std::rc::Rc<Vec<(u16, u32)>> {
         let key = (String::new(), self.store.files.len(), self.store.rows_total, self.table_scope_gen);
         if self.table_raw_key != key {
             let mut out = Vec::new();
@@ -445,11 +581,20 @@ impl Viewer {
                     }
                 }
             }
-            self.table_raw_rows = out;
+            // the row picked stays picked while it is among the rows shown (a
+            // filter added or taken off does not lose the place); the rows are
+            // in the files' order, so each is looked for by halves
+            if self.table_sel.is_some_and(|s| out.binary_search(&s).is_err()) {
+                self.table_sel = None;
+            }
+            self.table_multi.retain(|r| out.binary_search(r).is_ok());
+            self.table_reveal = true;
+            self.table_raw_longest = out.iter().map(|r| r.1).max().unwrap_or(0);
+            self.table_raw_rows = std::rc::Rc::new(out);
             self.table_raw_cache.clear();
             self.table_raw_key = key;
         }
-        &self.table_raw_rows
+        self.table_raw_rows.clone()
     }
 
     /// The width each column needs for what it holds among the rows shown,
@@ -497,8 +642,6 @@ impl Viewer {
         if !self.table_filters.contains(&f) {
             self.table_filters.push(f);
             self.table_scope_gen += 1;
-            self.table_sel = None;
-            self.table_multi.clear();
         }
     }
 
@@ -510,8 +653,6 @@ impl Viewer {
         self.table_scope = Some(TableScope { label, rows });
         self.table_scope_gen += 1;
         self.table_find.clear();
-        self.table_sel = None;
-        self.table_multi.clear();
         self.show_table = true;
     }
 
@@ -550,17 +691,38 @@ impl Viewer {
     /// The connection of the graph a row belongs to, if the graph shows it.
     fn graph_edge_of_row(&self, row: (u16, u32)) -> Result<usize, &'static str> {
         let ei = self.store.edge_at(row.0, row.1).ok_or("this row has no origin: the graph does not draw it")? as u32;
-        self.graph.edges.iter().position(|g| g.rows.contains(&ei)).ok_or("the connection of this row is not in the graph as it is filtered now (try Everything, or clear the filters)")
+        match &self.row_edge_map {
+            Some(map) => map.get(&ei).map(|k| *k as usize),
+            None => self.graph.edges.iter().position(|g| g.rows.contains(&ei)),
+        }
+        .ok_or("the connection of this row is not in the graph as it is filtered now (try Everything, or clear the filters)")
+    }
+
+    /// Which connection of the graph each row is drawn in: made once per
+    /// graph, so picking a row (and walking the rows with the keys) does
+    /// not search every connection each time.
+    fn ensure_row_edge_map(&mut self) {
+        if self.row_edge_map.is_none() {
+            let mut map: HashMap<u32, u32> = HashMap::with_capacity(self.graph.events.len());
+            for (k, g) in self.graph.edges.iter().enumerate() {
+                for &ei in &g.rows {
+                    map.entry(ei).or_insert(k as u32);
+                }
+            }
+            self.row_edge_map = Some(map);
+        }
     }
 
     /// A row picked in the timeline: its connection in the inspector, when
     /// the graph has it.
     pub(super) fn pick_row(&mut self, row: (u16, u32)) {
         self.table_sel = Some(row);
+        self.ensure_row_edge_map();
+        // (its rows are read when the inspector draws the connection, not
+        // here: walking the timeline with the keys reads one row, not 300)
         if let Ok(k) = self.graph_edge_of_row(row) {
             self.selected = Some(Sel::Edge(k));
             self.tab = Tab::Selection;
-            self.load_rows(k);
         }
     }
 
@@ -714,7 +876,7 @@ impl Viewer {
             // line 1 of the file is the header
             (info.path.clone(), self.table_sel.filter(|s| s.0 == f).map(|s| s.1 + 2))
         } else {
-            let rows: Vec<(u16, u32)> = self.table_raw_rows().to_vec();
+            let rows = self.table_raw_rows();
             let filters = self.table_filters.iter().map(|f| f.label()).collect::<Vec<_>>().join(" ");
             let label = match &self.table_scope {
                 Some(sc) if filters.is_empty() => sc.label.clone(),
@@ -765,6 +927,7 @@ impl Viewer {
             return;
         }
         let ctx = ui.ctx().clone();
+        self.sync_row_panel();
         let shown = self.table_raw_rows().len();
         let total = self.store.rows_total;
         let narrowed = self.table_scope.is_some() || !self.table_filters.is_empty();
@@ -779,8 +942,8 @@ impl Viewer {
         let mut forget: Option<String> = None;
         let mut reveal = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 if let Some(sc) = &self.table_scope {
                     let chip = egui::Button::new(egui::RichText::new(format!("{}  {}   {}", ic::FUNNEL, sc.label, ic::X)).color(theme::ACCENT_INK)).fill(theme::ACCENT).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 26.0));
                     if ui.add(chip).on_hover_text("The timeline shows the rows of this only. Click to go back to every row").clicked() {
@@ -814,7 +977,18 @@ impl Viewer {
                 }
                 let label = if narrowed { format!("{} of {} rows", shown, total) } else { format!("{} rows, all of the file(s)", shown) };
                 ui.label(egui::RichText::new(label).color(theme::MUTED).size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The buttons at the right end of the bar, when the bar has room
+                // for them after the filter; on a bar too narrow (the detail of a
+                // row open on a small window) they take a line of their own
+                // instead of being drawn over the filter.
+                let room = ui.available_width();
+                let layout = if room < TOOLS_WIDTH {
+                    ui.end_row();
+                    egui::Layout::left_to_right(egui::Align::Center)
+                } else {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(Vec2::new(if room < TOOLS_WIDTH { TOOLS_WIDTH } else { room }, 26.0), layout, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui.add(egui::Button::new(egui::RichText::new(ic::FOLDER_OPEN).size(14.0)).min_size(Vec2::new(30.0, 26.0))).on_hover_text("Show the timeline's file in its folder").clicked() {
                         reveal = true;
@@ -913,7 +1087,9 @@ impl Viewer {
         let (act, from_rows) = self.timeline_rows(ui);
         // the look is kept once it is settled (not at every step of a drag)
         if self.table_look_dirty && !ui.input(|i| i.pointer.any_down()) {
-            self.table_look.save();
+            if let Err(e) = self.table_look.save() {
+                self.status = e;
+            }
             self.table_look_dirty = false;
         }
         if from_rows.is_some() {
@@ -934,8 +1110,6 @@ impl Viewer {
         if clear_scope {
             self.table_scope = None;
             self.table_scope_gen += 1;
-            self.table_sel = None;
-            self.table_multi.clear();
         }
         let picked = self.table_sel.or_else(|| self.table_multi.iter().next().copied());
         let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
@@ -945,62 +1119,8 @@ impl Viewer {
             (None, Some(row)) if copy_key_takes_rows(pressed, focused, selecting, true) => Some(RowAct::Copy(row)),
             (a, _) => a,
         };
-        match act {
-            Some(RowAct::Select(row)) => {
-                self.table_multi.clear();
-                self.pick_row(row)
-            }
-            Some(RowAct::Toggle(row)) => {
-                // the row picked before is the first of the selection
-                if self.table_multi.is_empty() {
-                    if let Some(prev) = self.table_sel {
-                        self.table_multi.insert(prev);
-                    }
-                }
-                if !self.table_multi.remove(&row) {
-                    self.table_multi.insert(row);
-                }
-                self.table_sel = Some(row);
-                self.status = format!("Timeline: {} row(s) selected (right-click: show exactly them in the graph)", self.table_multi.len());
-            }
-            Some(RowAct::Range(row)) => {
-                let shown: Vec<(u16, u32)> = self.table_raw_rows().to_vec();
-                let anchor = self.table_sel.unwrap_or(row);
-                if let (Some(a), Some(b)) = (shown.iter().position(|r| *r == anchor), shown.iter().position(|r| *r == row)) {
-                    self.table_multi.extend(shown[a.min(b)..=a.max(b)].iter().copied());
-                }
-                self.status = format!("Timeline: {} row(s) selected (right-click: show exactly them in the graph)", self.table_multi.len());
-            }
-            Some(RowAct::Exact(row)) => {
-                let rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) { self.table_multi.iter().copied().collect() } else { vec![row] };
-                self.rows_to_graph_view(&rows);
-            }
-            Some(RowAct::Agent(row)) => {
-                let rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) { self.table_multi.iter().copied().collect() } else { vec![row] };
-                let what = if rows.len() > 1 { format!("the {} rows picked", rows.len()) } else { format!("line {}", row.1 + 2) };
-                self.rows_to_agentc00pr(&rows, &what);
-            }
-            Some(RowAct::Graph(row)) => self.row_to_graph(row),
-            Some(RowAct::Copy(row)) => {
-                let mut rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) && self.table_multi.len() > 1 { self.table_multi.iter().copied().collect() } else { vec![row] };
-                rows.sort_unstable();
-                match self.rows_text(&rows) {
-                    Ok(t) => {
-                        ctx.copy_text(t);
-                        self.status = if rows.len() > 1 { format!("{} rows copied", rows.len()) } else { format!("Line {} copied", row.1 + 2) };
-                    }
-                    Err(e) => self.status = format!("Cannot read the row: {}", e),
-                }
-            }
-            Some(RowAct::CopyCell(value)) => {
-                self.status = format!("Copied: {}", value.chars().take(80).collect::<String>());
-                ctx.copy_text(value);
-            }
-            Some(RowAct::Connection(row)) => match self.graph_edge_of_row(row) {
-                Ok(k) => self.timeline_of_edge(k),
-                Err(why) => self.status = format!("Line {}: {}", row.1 + 2, why),
-            },
-            None => {}
+        if let Some(a) = act {
+            self.row_act(&ctx, a);
         }
         if let Some((viewer, whole)) = open_req {
             self.open_rows_in(viewer, whole);
@@ -1037,6 +1157,66 @@ impl Viewer {
         }
     }
 
+    /// What was asked of a row: by a click on it, its menu, or its panel.
+    fn row_act(&mut self, ctx: &egui::Context, act: RowAct) {
+        match act {
+            RowAct::Select(row) => {
+                self.table_multi.clear();
+                self.pick_row(row)
+            }
+            RowAct::Toggle(row) => {
+                // the row picked before is the first of the selection
+                if self.table_multi.is_empty() {
+                    if let Some(prev) = self.table_sel {
+                        self.table_multi.insert(prev);
+                    }
+                }
+                if !self.table_multi.remove(&row) {
+                    self.table_multi.insert(row);
+                }
+                self.table_sel = Some(row);
+                self.status = format!("Timeline: {} row(s) selected (right-click: show exactly them in the graph)", self.table_multi.len());
+            }
+            RowAct::Range(row) => {
+                let shown = self.table_raw_rows();
+                let anchor = self.table_sel.unwrap_or(row);
+                if let (Ok(a), Ok(b)) = (shown.binary_search(&anchor), shown.binary_search(&row)) {
+                    self.table_multi.extend(shown[a.min(b)..=a.max(b)].iter().copied());
+                }
+                self.status = format!("Timeline: {} row(s) selected (right-click: show exactly them in the graph)", self.table_multi.len());
+            }
+            RowAct::Exact(row) => {
+                let rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) { self.table_multi.iter().copied().collect() } else { vec![row] };
+                self.rows_to_graph_view(&rows);
+            }
+            RowAct::Agent(row) => {
+                let rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) { self.table_multi.iter().copied().collect() } else { vec![row] };
+                let what = if rows.len() > 1 { format!("the {} rows picked", rows.len()) } else { format!("line {}", row.1 + 2) };
+                self.rows_to_agentc00pr(&rows, &what);
+            }
+            RowAct::Graph(row) => self.row_to_graph(row),
+            RowAct::Copy(row) => {
+                let mut rows: Vec<(u16, u32)> = if self.table_multi.contains(&row) && self.table_multi.len() > 1 { self.table_multi.iter().copied().collect() } else { vec![row] };
+                rows.sort_unstable();
+                match self.rows_text(&rows) {
+                    Ok(t) => {
+                        ctx.copy_text(t);
+                        self.status = if rows.len() > 1 { format!("{} rows copied", rows.len()) } else { format!("Line {} copied", row.1 + 2) };
+                    }
+                    Err(e) => self.status = format!("Cannot read the row: {}", e),
+                }
+            }
+            RowAct::CopyCell(value) => {
+                self.status = format!("Copied: {}", value.chars().take(80).collect::<String>());
+                ctx.copy_text(value);
+            }
+            RowAct::Connection(row) => match self.graph_edge_of_row(row) {
+                Ok(k) => self.timeline_of_edge(k),
+                Err(why) => self.status = format!("Line {}: {}", row.1 + 2, why),
+            },
+        }
+    }
+
     /// The rows, in the file's 19 columns, read from the file as they
     /// scroll into view. The margin on the left is the row's line in its
     /// file (1 is the header), the number an editor shows.
@@ -1049,13 +1229,23 @@ impl Viewer {
         let mut resize: Option<(usize, f32)> = None;
         let mut refit: Option<usize> = None;
         let mut hide: Option<usize> = None;
-        let rows: Vec<(u16, u32)> = self.table_raw_rows().to_vec();
+        // (the list is shared, not copied: a frame costs the rows in sight,
+        // not the rows of the timeline)
+        let rows = self.table_raw_rows();
         // every column as wide as what it holds among the rows shown (or as
         // the analyst dragged it), and the margin as wide as its longest line
         let fitted = self.fitted_widths(ui, &rows);
         let drawn = look.drawn(&fitted);
         let several_files = self.store.files.len() > 1;
-        let longest = rows.iter().map(|r| r.1).max().unwrap_or(0) as usize + 2;
+        let longest = self.table_raw_longest as usize + 2;
+        // the row picked, brought into sight when it was picked with the keys
+        // or the rows changed under it: the least scroll that shows it whole
+        let mut scroll_to: Option<f32> = None;
+        if std::mem::take(&mut self.table_reveal) {
+            if let Some(Ok(idx)) = self.table_sel.map(|s| rows.binary_search(&s)) {
+                scroll_to = reveal_offset(idx, row_h, self.table_view.0, self.table_view.1);
+            }
+        }
         let gutter = {
             let text = if several_files { format!("{}:{}", self.store.files.len(), longest) } else { longest.to_string() };
             (ui.painter().layout_no_wrap(text, FontId::monospace(look.font - 1.0), TEXT).size().x + 4.0).ceil().max(look.font * 2.0)
@@ -1126,11 +1316,23 @@ impl Viewer {
                     }
                 }
             });
-            theme::hairline(ui);
+            // a line under the names, close to them: the rows start right below
+            {
+                let r = ui.available_rect_before_wrap();
+                let y = ui.cursor().top();
+                ui.painter().hline(r.left()..=r.right(), y, Stroke::new(1.0, theme::BORDER));
+                ui.add_space(3.0);
+            }
             // (set here too: the rows that fit are counted with this spacing, and with
             // the default one fewer rows were drawn than the window has room for)
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical().id_salt("table-raw-rows").auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+            let mut area = egui::ScrollArea::vertical().id_salt("table-raw-rows").auto_shrink([false, false]);
+            if let Some(y) = scroll_to {
+                area = area.vertical_scroll_offset(y);
+            }
+            let mut first_in_sight = 0usize;
+            let scrolled = area.show_rows(ui, row_h, rows.len(), |ui, range| {
+                first_in_sight = range.start;
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // a row is as tall as its text asks, not as a button is
                 ui.spacing_mut().interact_size.y = row_h;
@@ -1169,10 +1371,14 @@ impl Viewer {
                         }
                     });
                     let rect = r.response.rect.expand2(Vec2::new(4.0, 0.0));
-                    let resp = ui.interact(rect, ui.scope_id().with(("timeline-row", key.0, key.1)), Sense::click());
+                    let resp = ui.interact(rect, row_id(key), Sense::click());
                     let picked = self.table_sel == Some(key) || self.table_multi.contains(&key);
                     if picked {
                         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(theme::ACCENT.r(), theme::ACCENT.g(), theme::ACCENT.b(), 46));
+                        // the one whose detail is in the panel, among the picked
+                        if self.table_sel == Some(key) {
+                            ui.painter().rect_filled(Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())), CornerRadius::ZERO, theme::ACCENT);
+                        }
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
                     } else if i % 2 == 1 {
@@ -1245,6 +1451,8 @@ impl Viewer {
                     });
                 }
             });
+            // (the first row drawn is the one cut by the top edge, or the one at it)
+            self.table_view = (first_in_sight as f32 * row_h, scrolled.inner_rect.height());
         });
         if let Some((ci, w)) = resize {
             // a column dragged keeps the width it was given
@@ -1264,6 +1472,611 @@ impl Viewer {
             }
         }
         (act, filter)
+    }
+}
+
+/// The names of the 19 columns and a row's values, one under the other,
+/// each value whole: wrapped over as many lines as it takes, and text
+/// that can be selected. A right click on a value filters by it or copies
+/// it. Gives the filter asked for, if one was.
+pub(super) fn fields_block(ui: &mut egui::Ui, salt: &str, names: &[&str], values: &[String], copied: &mut Option<String>) -> Option<RowFilter> {
+    let mut filter = None;
+    let name_w = 132.0;
+    // the columns the row leaves empty take one line between them all
+    let mut empty: Vec<&str> = Vec::new();
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (ci, name) in names.iter().enumerate() {
+        let value = values.get(ci).map(|s| s.as_str()).unwrap_or("");
+        if value.trim().is_empty() {
+            empty.push(name);
+            continue;
+        }
+        ui.push_id((salt, ci), |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (cell, _) = ui.allocate_exact_size(Vec2::new(name_w, 17.0), Sense::hover());
+                ui.painter().text(cell.left_top() + Vec2::new(0.0, 2.0), Align2::LEFT_TOP, *name, FontId::monospace(11.0), theme::MUTED);
+                let color = match ci {
+                    14 => match value {
+                        "significant" => SIGNIFICANT,
+                        "candidate" => CANDIDATE,
+                        _ => TEXT,
+                    },
+                    17 => verdict_color(crate::view::store::verdict_code(value.trim())).unwrap_or(TEXT),
+                    2 if value == "FAILED_LOGON" => EDGE_FAIL,
+                    _ => TEXT,
+                };
+                let resp = ui.add(egui::Label::new(egui::RichText::new(value).color(color).size(12.5)).wrap());
+                resp.context_menu(|ui| {
+                    ui.set_min_width(230.0);
+                    ui.label(egui::RichText::new(*name).monospace().small().color(theme::MUTED));
+                    if icon_button(ui, ic::FUNNEL, "Only the rows with this value").on_hover_text("A filter on this column: the rows whose column contains this value").clicked() {
+                        filter = Some(RowFilter::new(Some(ci), value, false));
+                        ui.close();
+                    }
+                    if icon_button(ui, ic::EYE_SLASH, "Leave these rows out").on_hover_text("A filter on this column: the rows whose column contains this value are not shown").clicked() {
+                        filter = Some(RowFilter::new(Some(ci), value, true));
+                        ui.close();
+                    }
+                    if icon_button(ui, ic::LINK, "Copy the value").clicked() {
+                        *copied = Some(value.to_string());
+                        ui.close();
+                    }
+                });
+            });
+        });
+    }
+    if !empty.is_empty() {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(egui::RichText::new(format!("empty in this row: {}", empty.join(", "))).color(theme::DIM).size(11.0)).wrap());
+    }
+    filter
+}
+
+impl Viewer {
+    /// The panel's row is the row picked: read when another is picked, and
+    /// what was being written on the one left is kept for when it is
+    /// picked again.
+    pub(super) fn sync_row_panel(&mut self) {
+        let Some(row) = self.table_sel else {
+            if let Some(p) = self.row_panel.take() {
+                self.keep_row_draft(p);
+            }
+            return;
+        };
+        if self.row_panel.as_ref().is_some_and(|p| p.row == row) {
+            return;
+        }
+        if let Some(p) = self.row_panel.take() {
+            self.keep_row_draft(p);
+        }
+        self.row_panel = Some(self.read_row_panel(row));
+    }
+
+    fn keep_row_draft(&mut self, p: RowPanel) {
+        if p.dirty() {
+            self.status = format!("Line {}: what you were writing on it is kept (not written to the timeline yet); pick the row again to go on", p.row.1 + 2);
+            self.row_drafts.insert(p.row, (p.pending, p.notes));
+        } else {
+            self.row_drafts.remove(&p.row);
+        }
+    }
+
+    fn read_row_panel(&mut self, row: (u16, u32)) -> RowPanel {
+        use crate::view::codes;
+        let mut p = match self.store.raw_row(row.0, row.1) {
+            Ok(fields) => {
+                let notes = fields.get(18).cloned().unwrap_or_default();
+                RowPanel { row, fields, pending: None, notes: notes.clone(), notes_saved: notes, msg: String::new(), failed: false }
+            }
+            Err(e) => RowPanel { row, fields: Vec::new(), pending: None, notes: String::new(), notes_saved: String::new(), msg: codes::msg(codes::ROW_READ, format!("line {} cannot be read from its file: {}", row.1 + 2, e)), failed: true },
+        };
+        if let Some((pending, notes)) = self.row_drafts.get(&row).cloned() {
+            p.pending = pending;
+            p.notes = notes;
+        }
+        p
+    }
+
+    /// Why a mark cannot be written now, if it cannot: a hunt under way is
+    /// rewriting these same files, and a mark written now would be lost
+    /// when the hunt replaces them, or the other way round.
+    pub(super) fn marks_blocked(&self) -> Option<String> {
+        if self.job.as_ref().is_some_and(|j| j.kind == tasks::JobKind::Hunt && j.done.is_none()) {
+            return Some(crate::view::codes::msg(crate::view::codes::MARK_HUNT, "A hunt is writing this timeline: mark it when the hunt ends (what you wrote stays in the box)"));
+        }
+        None
+    }
+
+    /// Write the panel's verdict and notes on its row, and on no other.
+    pub(super) fn write_row_mark(&mut self) {
+        let Some(p) = self.row_panel.as_ref() else { return };
+        let (row, verdict, notes) = (p.row, p.pending.unwrap_or_else(|| p.verdict()), p.notes.trim().to_string());
+        if let Some(why) = self.marks_blocked() {
+            self.status = why.clone();
+            if let Some(p) = self.row_panel.as_mut() {
+                p.msg = why;
+                p.failed = true;
+            }
+            return;
+        }
+        match self.store.mark(&[row], verdict, &notes) {
+            Ok(_) => {
+                self.row_drafts.remove(&row);
+                self.table_raw_cache.remove(&row);
+                // the connection it is drawn in counts its verdicts again
+                self.rows = None;
+                self.ensure_row_edge_map();
+                if let Ok(k) = self.graph_edge_of_row(row) {
+                    let mut counts = [0u32; 4];
+                    for &ei in &self.graph.edges[k].rows {
+                        counts[self.store.edges[ei as usize].verdict as usize] += 1;
+                    }
+                    self.graph.edges[k].verdicts = counts;
+                }
+                let mut p = self.read_row_panel(row);
+                p.msg = format!("Written on line {} of the timeline", row.1 + 2);
+                self.status = p.msg.clone();
+                self.row_panel = Some(p);
+            }
+            Err(e) => {
+                let text = e.to_string();
+                if crate::view::codes::of(&text) == Some(crate::view::codes::STALE) {
+                    self.stale = true;
+                }
+                self.status = format!("Line {} not marked: {}", row.1 + 2, text);
+                if let Some(p) = self.row_panel.as_mut() {
+                    p.msg = text;
+                    p.failed = true;
+                }
+            }
+        }
+    }
+
+    /// Move the row picked with the keys: one row, a page, to an end.
+    /// With `extend` (Shift) the rows passed over join the picked ones.
+    pub(super) fn move_row(&mut self, step: RowStep, extend: bool) {
+        let rows = self.table_raw_rows();
+        let row_h = self.table_look.row_height().max(1.0);
+        let at = self.table_sel.and_then(|s| rows.binary_search(&s).ok());
+        let top = (self.table_view.0 / row_h).ceil().max(0.0) as usize;
+        let Some(to) = step_row(rows.len(), at, top, step) else { return };
+        if extend {
+            let from = at.unwrap_or(to);
+            self.table_multi.extend(rows[from.min(to)..=from.max(to)].iter().copied());
+        } else {
+            self.table_multi.clear();
+        }
+        self.pick_row(rows[to]);
+        self.table_reveal = true;
+    }
+
+    /// A window is open over the timeline or the graph: the keys are its.
+    pub(super) fn any_dialog_open(&self) -> bool {
+        self.mark_dialog.is_some()
+            || self.note_draft.is_some()
+            || self.host_edit.is_some()
+            || self.edge_edit.is_some()
+            || self.merge_edit.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_cost.is_some()
+            || self.hunt_report.is_some()
+            || self.show_help
+            || self.show_about
+            || self.show_when
+            || self.show_save
+            || self.show_rules
+            || self.show_labels
+            || self.show_merges
+            || self.show_subnets_window
+            || self.show_last_log
+            || self.show_questions
+            || self.show_paths
+            || self.show_export
+            || self.show_story
+            || self.show_db
+            || self.show_cortex
+            || self.show_merge
+            || self.show_hunt
+            || self.ingest.open
+            || self.loading()
+    }
+
+    /// Close the window on top, of the ones a key may close (a wizard with
+    /// work in it, a job under way and a question that needs its answer
+    /// keep their own buttons). Says whether one was closed.
+    pub(super) fn close_top_dialog(&mut self) -> bool {
+        if self.confirm_delete.take().is_some() || self.mark_dialog.take().is_some() || self.note_draft.take().is_some() || self.host_edit.take().is_some() || self.edge_edit.take().is_some() || self.merge_edit.take().is_some() {
+            return true;
+        }
+        for flag in [
+            &mut self.show_help,
+            &mut self.show_about,
+            &mut self.show_when,
+            &mut self.show_save,
+            &mut self.show_rules,
+            &mut self.show_labels,
+            &mut self.show_merges,
+            &mut self.show_subnets_window,
+            &mut self.show_last_log,
+            &mut self.show_questions,
+            &mut self.show_paths,
+            &mut self.show_export,
+            &mut self.show_story,
+            &mut self.show_db,
+            &mut self.show_cortex,
+            &mut self.show_merge,
+            &mut self.show_hunt,
+        ] {
+            if *flag {
+                *flag = false;
+                return true;
+            }
+        }
+        self.hunt_report.take().is_some()
+    }
+
+    /// Esc: the window on top closes; with none open, the rows picked with
+    /// Ctrl or Shift are let go, then the row (or the host or connection)
+    /// picked. In a text box that has the keys, Esc leaves the box and no
+    /// more; a menu, a presentation and a recording keep the key.
+    pub(super) fn escape_key(&mut self, ctx: &egui::Context) {
+        // (egui lets go of the box that has the keys before the frame starts,
+        // on the same Esc: whether one had them is what the frame before saw)
+        let focused = ctx.memory(|m| m.focused());
+        let had_keys = std::mem::replace(&mut self.keys_in_box, focused.is_some());
+        if self.presenting || self.export.is_some() || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        // a text box with the keys: Esc leaves the box, and that is all it does
+        if had_keys || focused.is_some() {
+            if let Some(id) = focused {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.keys_in_box = false;
+            return;
+        }
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if self.close_top_dialog() {
+            return;
+        }
+        if self.show_table {
+            if !self.table_multi.is_empty() {
+                self.table_multi.clear();
+            } else {
+                self.table_sel = None;
+            }
+        } else {
+            self.selected = None;
+        }
+    }
+
+    /// The keys of the timeline, when nothing else has them (a text box, a
+    /// menu, a window over it) and no Ctrl, Cmd or Alt is held: Down / J
+    /// and Up / K pick the next and the previous row, Page Down / Page Up a
+    /// page away, Home / End the first and the last; Shift held, the rows
+    /// passed over are picked too; Enter brings the panel with the detail
+    /// of the row.
+    pub(super) fn timeline_keys(&mut self, ctx: &egui::Context) {
+        if self.store.files.is_empty() || self.any_dialog_open() || ctx.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let page = ((self.table_view.1 / self.table_look.row_height().max(1.0)).floor() as i64 - 1).max(1);
+        let (step, extend, enter) = ctx.input(|i| {
+            if i.modifiers.ctrl || i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.alt {
+                return (None, false, false);
+            }
+            let step = if i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J) {
+                Some(RowStep::By(1))
+            } else if i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K) {
+                Some(RowStep::By(-1))
+            } else if i.key_pressed(egui::Key::PageDown) {
+                Some(RowStep::By(page))
+            } else if i.key_pressed(egui::Key::PageUp) {
+                Some(RowStep::By(-page))
+            } else if i.key_pressed(egui::Key::Home) {
+                Some(RowStep::First)
+            } else if i.key_pressed(egui::Key::End) {
+                Some(RowStep::Last)
+            } else {
+                None
+            };
+            (step, i.modifiers.shift, i.key_pressed(egui::Key::Enter))
+        });
+        if let Some(step) = step {
+            self.move_row(step, extend);
+        }
+        if enter && self.table_sel.is_some() {
+            self.show_inspector = true;
+        }
+    }
+
+    /// `--select`: Timeline mode, on this row, its detail in the panel.
+    pub(super) fn select_row_at_start(&mut self, row: (u16, u32)) {
+        self.show_table = true;
+        let rows = self.table_raw_rows();
+        if rows.binary_search(&row).is_ok() {
+            self.pick_row(row);
+            self.show_inspector = true;
+            self.table_reveal = true;
+            self.status = format!("Timeline: line {}", row.1 + 2);
+        } else {
+            self.status = crate::view::codes::msg(crate::view::codes::SELECT_OPTION, format!("--select: line {} is not among the rows shown (the timeline has {} rows; a --filter may leave it out)", row.1 + 2, self.store.rows_total));
+        }
+    }
+
+    /// Every couple of seconds: did a timeline change on disk under the
+    /// window (another program wrote it: a hunt from a console, a case
+    /// tool's marks, a parse again)? Then the lines here are no longer its
+    /// lines; the window says so and nothing is written until it is read
+    /// again. Not while the window itself is writing or reading them.
+    pub(super) fn watch_files(&mut self, ctx: &egui::Context) {
+        if self.store.files.is_empty() || self.stale {
+            return;
+        }
+        let every = std::time::Duration::from_secs(2);
+        if self.stale_checked.elapsed() < every {
+            return;
+        }
+        self.stale_checked = std::time::Instant::now();
+        let busy = self.loading() || self.hunt_loading.is_some() || self.job.as_ref().is_some_and(|j| j.done.is_none());
+        if !busy && self.store.changed() {
+            self.stale = true;
+            self.status = crate::view::codes::msg(crate::view::codes::STALE, "The timeline changed on disk since it was read: read it again before marking");
+        }
+        ctx.request_repaint_after(every);
+    }
+
+    /// The bar that says the timeline changed on disk, with the way out.
+    pub(super) fn stale_bar(&mut self, ui: &mut egui::Ui) {
+        let mut again = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{}  The timeline changed on disk since it was read: the rows shown may not be the file's any more, and no verdict or note is written until it is read again.", ic::WARNING)).color(CANDIDATE).size(12.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(theme::semibold(format!("{}  Read it again", ic::ARROW_CLOCKWISE), 12.5).color(theme::ACCENT_INK)).fill(CANDIDATE).stroke(Stroke::NONE)).on_hover_text("Reads the timeline from disk again. The row picked is picked again by what it is, wherever it is now; what you were writing on it stays in the box").clicked() {
+                    again = true;
+                }
+                ui.label(egui::RichText::new(crate::view::codes::STALE).monospace().color(theme::DIM).size(11.0));
+            });
+        });
+        if again {
+            self.reload();
+        }
+    }
+
+    /// A store read again takes the place of the one shown: what was read
+    /// from the old one is forgotten, and the row picked is picked again
+    /// by what it is (its 14 event columns), on its line or wherever it is
+    /// now; a row that is no longer there is let go. What was being written
+    /// on it goes with it.
+    pub(super) fn adopt_store(&mut self, store: Store) {
+        let sel = self.table_sel;
+        let panel = self.row_panel.take().filter(|p| Some(p.row) == sel && p.fields.len() >= 14);
+        let draft = panel.as_ref().filter(|p| p.dirty()).map(|p| (p.pending, p.notes.clone())).or_else(|| sel.and_then(|r| self.row_drafts.get(&r).cloned()));
+        self.store = store;
+        self.table_raw_cache.clear();
+        self.table_raw_key.1 = usize::MAX;
+        self.table_fit = None;
+        self.rows = None;
+        self.row_edge_map = None;
+        self.edge_row_open = None;
+        self.stale = false;
+        self.stale_checked = std::time::Instant::now();
+        self.row_drafts.clear();
+        self.table_multi.clear();
+        // a narrowing to rows keeps the ones the files still have
+        if let Some(sc) = self.table_scope.as_mut() {
+            let store = &self.store;
+            sc.rows.retain(|r| (r.1 as usize) < store.file_rows(r.0));
+        }
+        self.table_sel = match (sel, &panel) {
+            (Some(row), Some(p)) => self.store.find_row(row, &p.fields[..14]),
+            _ => None,
+        };
+        if let (Some(row), Some(d)) = (self.table_sel, draft) {
+            self.row_drafts.insert(row, d);
+        }
+        self.table_reveal = true;
+    }
+
+    /// The side panel of Timeline mode: the row picked, whole. Its 19
+    /// columns one under the other with every value complete, the hunt's
+    /// reasons, and the verdict and the notes of that row alone.
+    pub(super) fn row_panel(&mut self, ui: &mut egui::Ui) {
+        self.sync_row_panel();
+        let Some(p) = self.row_panel.as_ref() else { return };
+        let row = p.row;
+        let cols = raw_columns();
+        let several = self.store.files.len() > 1;
+        let f = |k: usize| p.fields.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
+        let mut step: Option<RowStep> = None;
+        let mut close = false;
+        let mut act: Option<RowAct> = None;
+        let mut filter: Option<RowFilter> = None;
+        let mut copied: Option<String> = None;
+        let mut save = false;
+        let mut revert = false;
+        let (mut pending, mut notes) = (p.pending, p.notes.clone());
+        let (verdict, dirty, msg, failed, readable) = (p.verdict(), p.dirty(), p.msg.clone(), p.failed, !p.fields.is_empty());
+        let fields = p.fields.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(theme::semibold(format!("{}  Line {}", ic::TABLE, row.1 + 2), 14.0).color(TEXT)).on_hover_text("The row's line in its file (1 is the header): the number an editor shows");
+            if several {
+                let name = self.store.files.get(row.0 as usize).map(|i| std::path::Path::new(&i.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
+                ui.add(egui::Label::new(egui::RichText::new(name).color(theme::DIM).size(11.5)).truncate());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.add(egui::Button::new(egui::RichText::new(ic::X).size(13.0)).frame(false)).on_hover_text("Close the detail (Esc lets the row go). The Inspector button of the bar brings it back").clicked() {
+                    close = true;
+                }
+                if ui.add(egui::Button::new("next").min_size(Vec2::new(0.0, 22.0))).on_hover_text("The next row shown (Down, or J)").clicked() {
+                    step = Some(RowStep::By(1));
+                }
+                if ui.add(egui::Button::new("previous").min_size(Vec2::new(0.0, 22.0))).on_hover_text("The previous row shown (Up, or K)").clicked() {
+                    step = Some(RowStep::By(-1));
+                }
+            });
+        });
+        theme::hairline(ui);
+        // the mark of the row stays at the foot of the panel, in sight
+        // however long the row is; the row scrolls above it
+        if readable {
+            egui::Panel::bottom("row-mark").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 })).show_separator_line(true).resizable(false).show(ui, |ui| {
+            // the analyst's mark, on this row alone
+            theme::section_help(ui, "Mark this row", "A verdict and notes on this row, and on no other: they are written into the timeline's own columns `verdict` and `notes`, at once, when you press the button. The same from a console: masstin -a mark -f TIMELINE --rows LINE --verdict WORD --notes TEXT.");
+            let current = pending.unwrap_or(verdict);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for v in 1..4u8 {
+                    let c = verdict_color(v).unwrap_or(theme::MUTED);
+                    if ui.add(egui::Button::selectable(current == v, egui::RichText::new(VERDICT_NAMES[v as usize]).color(c))).clicked() {
+                        pending = Some(v);
+                    }
+                }
+                if ui.add(egui::Button::selectable(current == 0, "no verdict")).on_hover_text("The row with no verdict: the column empty").clicked() {
+                    pending = Some(0);
+                }
+            });
+            ui.add_space(2.0);
+            ui.add(egui::TextEdit::multiline(&mut notes).id_salt("row-notes").desired_rows(2).desired_width(f32::INFINITY).hint_text("notes on this row (written into the timeline)"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let button = egui::Button::new(theme::semibold("Write on this row", 13.0).color(if dirty { theme::ACCENT_INK } else { theme::MUTED })).fill(if dirty { ACCENT } else { theme::FIELD }).stroke(Stroke::NONE);
+                if ui.add_enabled(dirty, button).on_hover_text("The verdict chosen and the notes, into this row of the timeline").on_disabled_hover_text("Nothing to write: the row has this verdict and these notes").clicked() {
+                    save = true;
+                }
+                if dirty {
+                    if ui.add(egui::Button::new(egui::RichText::new("undo").color(theme::MUTED)).frame(false)).on_hover_text("Back to what the timeline has on this row").clicked() {
+                        revert = true;
+                    }
+                    ui.label(egui::RichText::new("not written yet").color(CANDIDATE).small());
+                }
+            });
+            if !msg.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(&msg).color(if failed { SIGNIFICANT } else { theme::MUTED }).small()).wrap());
+            }
+            });
+        }
+        egui::ScrollArea::vertical().id_salt("row-panel").auto_shrink([false, false]).show(ui, |ui| {
+            if !readable {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&msg).color(SIGNIFICANT));
+                return;
+            }
+            // what the row is, in a glance
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(f(0)).monospace().size(15.0).color(TEXT));
+            let who = crate::graph_hunt_common::account::account_shown(&f(5), &f(6), &f(1));
+            let from = match (f(7).as_str(), f(8).as_str()) {
+                ("" | "-", "" | "-") => String::new(),
+                ("" | "-", ip) => ip.to_string(),
+                (name, "" | "-") => name.to_string(),
+                (name, ip) => format!("{} ({})", name, ip),
+            };
+            ui.add(egui::Label::new(theme::medium(if from.is_empty() { format!("{} on {}", if who.is_empty() { "(no account)" } else { &who }, f(1)) } else { format!("{}   {}  to  {}", if who.is_empty() { "(no account)" } else { &who }, from, f(1)) }, 13.5).color(TEXT)).wrap());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let event = f(2);
+                if !event.is_empty() {
+                    let _ = theme::pill(ui, true, &event, if event == "FAILED_LOGON" { EDGE_FAIL } else { EDGE_OK });
+                }
+                if !f(3).is_empty() || !f(4).is_empty() {
+                    let _ = theme::pill(ui, true, &format!("event {} · logon type {}", if f(3).is_empty() { "-".to_string() } else { f(3) }, if f(4).is_empty() { "-".to_string() } else { f(4) }), theme::MUTED);
+                }
+                let hunt = crate::view::store::hunt_code(&f(14));
+                if hunt != 0 {
+                    let score = f(15);
+                    let _ = theme::pill(ui, true, &if score.is_empty() { HUNT_NAMES[hunt as usize].to_string() } else { format!("{} · score {}", HUNT_NAMES[hunt as usize], score) }, hunt_color(hunt).unwrap_or(theme::MUTED));
+                }
+                if verdict != 0 {
+                    let _ = theme::pill(ui, true, VERDICT_NAMES[verdict as usize], verdict_color(verdict).unwrap_or(theme::MUTED));
+                }
+            });
+            // what the row says of itself, whole: the text an analyst reads first
+            // (in the table it is cut to its column)
+            let detail = f(12);
+            if !detail.is_empty() {
+                ui.add_space(6.0);
+                egui::Frame::new().fill(theme::PANEL_2).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(egui::RichText::new(detail).color(TEXT).size(12.5)).wrap());
+                });
+            }
+            // why the hunt says so: its reasons, one per line
+            let why = f(16);
+            if !why.is_empty() {
+                ui.add_space(6.0);
+                for reason in why.split("; ").filter(|r| !r.trim().is_empty()) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(egui::RichText::new("·").color(theme::MUTED));
+                        ui.add(egui::Label::new(egui::RichText::new(reason.trim()).color(TEXT).size(12.5)).wrap());
+                    });
+                }
+            }
+            // the row whole
+            ui.add_space(8.0);
+            theme::section_help(ui, "The row, whole", "The 19 columns of the timeline as the file has them, each value complete. Select a text to copy it; right-click a value to filter the timeline by it or to copy it.");
+            if let Some(fl) = fields_block(ui, "row", &cols, &fields, &mut copied) {
+                filter = Some(fl);
+            }
+            // where to go from it
+            ui.add_space(10.0);
+            theme::section(ui, "From this row");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                if ui.button(format!("{}  Its connection in the graph", ic::GRAPH)).on_hover_text("Graph mode, with the connection this row belongs to selected").clicked() {
+                    act = Some(RowAct::Graph(row));
+                }
+                if ui.button(format!("{}  The rows of its connection", ic::FUNNEL)).on_hover_text("The timeline narrowed to the rows of the same connection: same origin, destination and account").clicked() {
+                    act = Some(RowAct::Connection(row));
+                }
+                if ui.button(format!("{}  Copy the row", ic::LINK)).on_hover_text("The row as the file has it, one line (Ctrl + C does the same)").clicked() {
+                    act = Some(RowAct::Copy(row));
+                }
+                if ui.button(format!("{}  agentc00pr", ic::APP_WINDOW)).on_hover_text("agentc00pr's viewer on the case this timeline is in, showing this event").clicked() {
+                    act = Some(RowAct::Agent(row));
+                }
+            });
+            ui.add_space(8.0);
+        });
+        if let Some(p) = self.row_panel.as_mut() {
+            p.pending = pending;
+            p.notes = notes;
+            if revert {
+                p.pending = None;
+                p.notes = p.notes_saved.clone();
+                p.msg.clear();
+                p.failed = false;
+            }
+        }
+        if revert {
+            self.row_drafts.remove(&row);
+        }
+        if save {
+            self.write_row_mark();
+        }
+        if let Some(text) = copied {
+            self.status = format!("Copied: {}", text.chars().take(80).collect::<String>());
+            ui.ctx().copy_text(text);
+        }
+        if let Some(fl) = filter {
+            self.add_table_filter(fl);
+        }
+        if let Some(a) = act {
+            self.row_act(&ui.ctx().clone(), a);
+        }
+        if let Some(s) = step {
+            self.move_row(s, false);
+        }
+        if close {
+            self.show_inspector = false;
+        }
     }
 }
 
@@ -1454,5 +2267,539 @@ mod tests {
         let line = manifest.lines().find(|l| l.trim_start().starts_with("eframe =")).expect("eframe dependency");
         assert!(line.contains("\"clipboard\""), "eframe without the clipboard: {line}");
         assert!(line.contains("\"links\""), "eframe without links: {line}");
+    }
+}
+
+/// The timeline as an analyst uses it, on a window that is not on screen:
+/// rows picked with the mouse and the keys, the detail of a row, its mark.
+#[cfg(test)]
+mod row_tests {
+    use super::super::headless::{row, Rig};
+    use super::*;
+    use egui::{Key, Modifiers};
+
+    const LONG: &str = "ran C:\\Windows\\Temp\\svc-update.exe with the arguments /install /quiet /norestart /log C:\\ProgramData\\update\\install.log as a service named UpdateSvc started by services.exe on behalf of the session";
+
+    /// Twelve rows on WS01 -> SRV01 .. SRV12, one a day; row 3 has a long
+    /// detail, row 5 is a logoff with no origin (not an edge of the graph).
+    fn twelve() -> Vec<String> {
+        (0..12u32)
+            .map(|k| match k {
+                3 => row(k + 1, 10, "WS01", "SRV04", "alice", "SUCCESSFUL_LOGON", LONG, "significant,43,new destination for the account; outside its hours,,"),
+                5 => row(k + 1, 10, "", "SRV06", "bob", "LOGOFF", "", ",,,,"),
+                _ => row(k + 1, 10, "WS01", &format!("SRV{:02}", k + 1), if k % 2 == 0 { "alice" } else { "bob" }, "SUCCESSFUL_LOGON", "", ",,,,"),
+            })
+            .collect()
+    }
+
+    fn timeline(name: &str) -> Rig {
+        let mut rig = Rig::open(name, &twelve());
+        rig.v.show_table = true;
+        rig.frames(3);
+        rig
+    }
+
+    /// What the window was told about: a row is picked with one click and
+    /// its detail stays, whole, with nothing held: the pointer gone
+    /// elsewhere, frames passing, the rows scrolled, a filter added.
+    #[test]
+    fn a_row_picked_keeps_its_detail_with_nothing_held() {
+        let mut rig = timeline("held-row");
+        assert!(rig.v.table_sel.is_none());
+        // in the table the long value is cut to its column: it is not on screen whole
+        assert!(!rig.sees(LONG), "the cell shows the value cut");
+        rig.shot("before");
+        rig.click_row(3);
+        rig.shot("picked");
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        assert!(rig.sees(LONG), "the detail of the row picked shows the value whole");
+        assert!(rig.sees("Line 5"));
+        assert!(rig.sees("new destination for the account") && rig.sees("outside its hours"), "the hunt's reasons, one per line");
+        assert!(rig.sees("Write on this row"), "the mark of the row is in sight without scrolling");
+        rig.shot("picked");
+        // the pointer leaves the row and the window is left alone
+        rig.hover(egui::pos2(300.0, 600.0));
+        rig.frames(30);
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        assert!(rig.sees(LONG), "nothing held, and the detail is still there");
+        // a click on the panel itself (its text) is not a click on another row
+        rig.click(egui::pos2(1100.0, 500.0));
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        // a filter that keeps the row keeps it picked
+        rig.v.add_table_filter(RowFilter::new(Some(5), "alice", false));
+        rig.frames(3);
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        assert!(rig.sees(LONG));
+        // one that leaves it out lets it go: no detail of a row that is not shown
+        rig.v.add_table_filter(RowFilter::new(Some(1), "SRV01", false));
+        rig.frames(3);
+        assert_eq!(rig.v.table_sel, None);
+        assert!(!rig.sees(LONG));
+    }
+
+    /// The keys walk the rows: Down / J, Up / K, a page, the ends; they stop
+    /// at the ends, start from the first row in sight, and bring the row
+    /// picked into sight. Held with Ctrl or Cmd they are not the timeline's,
+    /// and typed into a text box they are text.
+    #[test]
+    fn the_keys_walk_the_rows() {
+        let many: Vec<String> = (0..200u32).map(|k| row(1 + k / 24, k % 24, "WS01", &format!("SRV{:03}", k), "alice", "SUCCESSFUL_LOGON", "", ",,,,")).collect();
+        let mut rig = Rig::open("keys", &many);
+        rig.v.show_table = true;
+        rig.frames(3);
+        // nothing picked: the first key picks the first row in sight
+        rig.key(Key::ArrowDown);
+        assert_eq!(rig.v.table_sel, Some((0, 0)));
+        rig.key(Key::ArrowDown);
+        rig.key(Key::J);
+        assert_eq!(rig.v.table_sel, Some((0, 2)));
+        rig.key(Key::K);
+        rig.key(Key::ArrowUp);
+        rig.key(Key::ArrowUp);
+        assert_eq!(rig.v.table_sel, Some((0, 0)), "it stops at the first row");
+        // the detail follows the row with no click
+        assert!(rig.sees("Line 2"));
+        // with Ctrl, Cmd or Alt held the key is somebody else's
+        for held in [Modifiers::CTRL, Modifiers::COMMAND, Modifiers::ALT] {
+            rig.key_with(Key::ArrowDown, held);
+            rig.key_with(Key::J, held);
+        }
+        assert_eq!(rig.v.table_sel, Some((0, 0)));
+        // the ends, and the row picked is brought into sight
+        rig.key(Key::End);
+        assert_eq!(rig.v.table_sel, Some((0, 199)));
+        assert!(rig.row_rect((0, 199)).is_some_and(|r| r.bottom() <= 720.0), "the last row is drawn, in sight");
+        rig.key(Key::ArrowDown);
+        assert_eq!(rig.v.table_sel, Some((0, 199)), "it stops at the last row");
+        rig.key(Key::PageUp);
+        let after_page = rig.v.table_sel.unwrap().1;
+        assert!(after_page < 199 && after_page > 150, "a page is the rows in sight, less one: {after_page}");
+        rig.key(Key::PageDown);
+        assert_eq!(rig.v.table_sel, Some((0, 199)));
+        rig.key(Key::Home);
+        assert_eq!(rig.v.table_sel, Some((0, 0)));
+        assert!(rig.row_rect((0, 0)).is_some());
+        // Shift held: the rows passed over are picked too
+        rig.key_with(Key::ArrowDown, Modifiers::SHIFT);
+        rig.key_with(Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(rig.v.table_sel, Some((0, 2)));
+        assert_eq!(rig.v.table_multi.iter().copied().collect::<Vec<_>>(), vec![(0, 0), (0, 1), (0, 2)]);
+        // a plain step lets them go
+        rig.key(Key::ArrowDown);
+        assert!(rig.v.table_multi.is_empty());
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        // typed in the filter box, a J is a letter of the filter
+        let find = egui::pos2(240.0, 102.0);
+        rig.click(find);
+        rig.type_text("j");
+        rig.key(Key::J);
+        rig.key(Key::K);
+        assert_eq!(rig.v.table_find, "j");
+        assert_eq!(rig.v.table_sel, Some((0, 3)), "the keys were the box's");
+        // Enter brings the detail back when the panel was closed
+        rig.key(Key::Escape); // the box lets go of the keys
+        rig.v.table_find.clear();
+        rig.v.show_inspector = false;
+        rig.frames(2);
+        assert!(!rig.sees("Line 5"));
+        assert!(rig.ctx.memory(|m| m.focused()).is_none(), "Esc left the box");
+        rig.key(Key::Enter);
+        assert!(rig.v.show_inspector, "Enter brings the panel");
+        assert!(rig.sees("Line 5"));
+        rig.shot("keys");
+    }
+
+    /// Esc closes the window on top first; with none, it lets go of the
+    /// rows picked with Shift, then of the row.
+    #[test]
+    fn esc_closes_a_window_before_it_lets_a_row_go() {
+        let mut rig = timeline("esc");
+        rig.click_row(2);
+        rig.key_with(Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(rig.v.table_multi.len(), 2);
+        rig.v.show_help = true;
+        rig.v.show_about = true;
+        rig.frames(2);
+        // with a window open the arrows are not the timeline's
+        rig.key(Key::ArrowDown);
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        rig.key(Key::Escape);
+        assert!(!rig.v.show_help && rig.v.show_about, "one window per press");
+        rig.key(Key::Escape);
+        assert!(!rig.v.show_about);
+        assert_eq!((rig.v.table_sel, rig.v.table_multi.len()), (Some((0, 3)), 2), "the rows are still picked");
+        rig.key(Key::Escape);
+        assert_eq!((rig.v.table_sel, rig.v.table_multi.len()), (Some((0, 3)), 0));
+        rig.key(Key::Escape);
+        assert_eq!(rig.v.table_sel, None);
+        // in Graph mode it lets go of what is picked there
+        rig.v.show_table = false;
+        rig.v.selected = Some(Sel::Node(0));
+        rig.frames(2);
+        rig.key(Key::Escape);
+        assert_eq!(rig.v.selected, None);
+    }
+
+    /// A verdict and notes from the panel go on the row picked and on no
+    /// other, whether the graph draws the row or not; what was typed and
+    /// not written waits on its row.
+    #[test]
+    fn the_panel_marks_its_row_and_no_other() {
+        let mut rig = timeline("mark");
+        let file = || std::fs::read_to_string(&rig_csv("mark")).unwrap();
+        fn rig_csv(name: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("masstin-view-tests-{}", std::process::id())).join(name).join("timeline.csv")
+        }
+        rig.click_row(3);
+        {
+            let p = rig.v.row_panel.as_mut().unwrap();
+            assert!(!p.dirty());
+            p.pending = Some(2);
+            p.notes = "seen in the EDR too, ask the owner".to_string();
+            assert!(p.dirty());
+        }
+        rig.frame();
+        assert!(rig.sees("not written yet"));
+        // another row is picked before writing: the draft is kept, not written
+        rig.key(Key::ArrowDown);
+        assert_eq!(rig.v.table_sel, Some((0, 4)));
+        assert!(!file().contains("ask the owner"));
+        assert!(rig.v.status.contains("kept"), "{}", rig.v.status);
+        rig.key(Key::ArrowUp);
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert_eq!((p.row, p.pending, p.notes.as_str()), ((0, 3), Some(2), "seen in the EDR too, ask the owner"));
+        rig.v.write_row_mark();
+        rig.frames(2);
+        let lines: Vec<String> = file().lines().map(str::to_string).collect();
+        assert!(lines[4].ends_with(",confirmed,\"seen in the EDR too, ask the owner\""), "{}", lines[4]);
+        assert_eq!(lines.iter().filter(|l| l.contains("confirmed")).count(), 1, "one row marked");
+        assert!(lines[4].contains("significant,43,"), "the hunt's columns are kept");
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert!(!p.dirty() && !p.failed && p.verdict() == 2, "{}", p.msg);
+        assert!(rig.v.row_drafts.is_empty());
+        // the table shows it without reading the timeline again
+        assert_eq!(rig.v.table_raw_cache.get(&(0, 3)).map(|f| f[17].clone()), Some("confirmed".to_string()));
+        // a row the graph does not draw (a logoff, no origin) is marked the same
+        rig.click_row(5);
+        assert!(rig.v.store.edge_at(0, 5).is_none());
+        rig.v.row_panel.as_mut().unwrap().pending = Some(3);
+        rig.v.write_row_mark();
+        let lines: Vec<String> = file().lines().map(str::to_string).collect();
+        assert!(lines[6].ends_with(",benign,"), "{}", lines[6]);
+        // taking a verdict off, and the notes with it
+        rig.click_row(3);
+        {
+            let p = rig.v.row_panel.as_mut().unwrap();
+            p.pending = Some(0);
+            p.notes.clear();
+        }
+        rig.v.write_row_mark();
+        assert!(!file().contains("confirmed") && !file().contains("ask the owner"));
+        rig.shot("marked");
+    }
+
+    /// A timeline that another program wrote under the window: no mark is
+    /// written on lines that are no longer the rows shown, the window says
+    /// so, and read again the row picked is found by what it is.
+    #[test]
+    fn a_timeline_changed_on_disk_is_not_written_on() {
+        let mut rig = timeline("stale");
+        rig.click_row(3);
+        rig.v.row_panel.as_mut().unwrap().pending = Some(1);
+        rig.v.row_panel.as_mut().unwrap().notes = "mine".to_string();
+        // another program puts two rows before every other (a parse again)
+        let text = std::fs::read_to_string(&rig.csv).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines.insert(1, row(1, 1, "WS09", "SRV90", "carol", "SUCCESSFUL_LOGON", "", ",,,,"));
+        lines.insert(1, row(1, 0, "WS09", "SRV91", "carol", "SUCCESSFUL_LOGON", "", ",,,,"));
+        let changed = format!("{}\n", lines.join("\n"));
+        std::fs::write(&rig.csv, &changed).unwrap();
+        rig.v.write_row_mark();
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert!(p.failed && p.msg.contains("[E-VIEW-STALE]"), "{}", p.msg);
+        assert_eq!(std::fs::read_to_string(&rig.csv).unwrap(), changed, "nothing written");
+        assert!(rig.v.stale);
+        rig.frames(2);
+        assert!(rig.sees("Read it again"));
+        rig.shot("stale");
+        // what was being written is still in the box
+        assert_eq!(rig.v.row_panel.as_ref().unwrap().notes, "mine");
+        // read again: the row is the same row, two lines further down
+        let store = Store::load(&[rig.csv.to_string_lossy().to_string()], 0.05).unwrap();
+        rig.v.adopt_store(store);
+        rig.frames(3);
+        assert!(!rig.v.stale);
+        assert_eq!(rig.v.table_sel, Some((0, 5)));
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert_eq!((p.row, p.pending, p.notes.as_str(), p.fields[1].as_str()), ((0, 5), Some(1), "mine", "SRV04"));
+        rig.v.write_row_mark();
+        let after = std::fs::read_to_string(&rig.csv).unwrap();
+        assert!(after.lines().nth(6).unwrap().ends_with(",suspicious,mine"), "{}", after);
+        // a row that is gone when the timeline is read again is let go
+        let kept: Vec<&str> = after.lines().enumerate().filter(|(k, _)| *k != 6).map(|(_, l)| l).collect();
+        std::fs::write(&rig.csv, format!("{}\n", kept.join("\n"))).unwrap();
+        let store = Store::load(&[rig.csv.to_string_lossy().to_string()], 0.05).unwrap();
+        rig.v.adopt_store(store);
+        rig.frames(2);
+        assert_eq!(rig.v.table_sel, None);
+    }
+
+    /// The watch that notices a timeline written by somebody else.
+    #[test]
+    fn the_window_notices_a_timeline_written_by_another() {
+        let mut rig = timeline("watch");
+        rig.v.stale_checked = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        rig.frame();
+        assert!(!rig.v.stale, "nothing changed");
+        // the window's own marks are not somebody else's
+        rig.click_row(1);
+        rig.v.row_panel.as_mut().unwrap().pending = Some(1);
+        rig.v.write_row_mark();
+        rig.v.stale_checked = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        rig.frame();
+        assert!(!rig.v.stale, "its own writing is known");
+        let mut text = std::fs::read_to_string(&rig.csv).unwrap();
+        text.push_str(&row(20, 1, "WS09", "SRV90", "carol", "SUCCESSFUL_LOGON", "", ",,,,"));
+        text.push('\n');
+        std::fs::write(&rig.csv, text).unwrap();
+        rig.v.stale_checked = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        rig.frame();
+        assert!(rig.v.stale);
+        assert!(rig.v.status.contains("[E-VIEW-STALE]"));
+    }
+
+    /// After a hunt (or any reading again) the rows the table had read are
+    /// forgotten: it showed the columns of the file before the hunt.
+    #[test]
+    fn rows_read_before_a_hunt_are_read_again_after_it() {
+        let mut rig = timeline("after-hunt");
+        rig.frames(2);
+        assert_eq!(rig.v.table_raw_cache.get(&(0, 0)).map(|f| f[14].clone()), Some(String::new()));
+        // the hunt writes its columns into the same file, the same rows
+        let text = std::fs::read_to_string(&rig.csv).unwrap();
+        let hunted: Vec<String> = text.lines().enumerate().map(|(k, l)| if k == 1 { format!("{}candidate,21,rare hour,,", l.trim_end_matches(",,,,")) } else { l.to_string() }).collect();
+        std::fs::write(&rig.csv, format!("{}\n", hunted.join("\n"))).unwrap();
+        let store = Store::load(&[rig.csv.to_string_lossy().to_string()], 0.05).unwrap();
+        rig.v.adopt_store(store);
+        rig.frames(2);
+        assert_eq!(rig.v.table_raw_cache.get(&(0, 0)).map(|f| f[14].clone()), Some("candidate".to_string()));
+    }
+
+    /// A frame costs the rows in sight, not the rows of the timeline: the
+    /// list of rows is one list, shared, and only the rows drawn are read.
+    #[test]
+    fn a_frame_does_not_copy_the_rows() {
+        let many: Vec<String> = (0..5000u32).map(|k| row(1 + (k / 24) % 28, k % 24, "WS01", &format!("SRV{:04}", k), "alice", "SUCCESSFUL_LOGON", "", ",,,,")).collect();
+        let mut rig = Rig::open("big", &many);
+        rig.v.show_table = true;
+        rig.frames(3);
+        let first = rig.v.table_raw_rows();
+        rig.frames(3);
+        assert!(std::rc::Rc::ptr_eq(&first, &rig.v.table_raw_rows()), "the same list from frame to frame");
+        assert_eq!((first.len(), rig.v.table_raw_longest), (5000, 4999));
+        assert!(rig.v.table_raw_cache.len() < 100, "only the rows in sight are read: {}", rig.v.table_raw_cache.len());
+        // picking rows one after another does not search the connections each time
+        rig.key(Key::ArrowDown);
+        assert!(rig.v.row_edge_map.is_some());
+    }
+
+    #[test]
+    fn the_steps_of_the_keys_and_the_scroll_that_shows_a_row() {
+        assert_eq!(step_row(0, None, 0, RowStep::By(1)), None);
+        assert_eq!(step_row(10, None, 4, RowStep::By(1)), Some(4));
+        assert_eq!(step_row(10, None, 40, RowStep::By(-1)), Some(9));
+        assert_eq!(step_row(10, Some(3), 0, RowStep::By(1)), Some(4));
+        assert_eq!(step_row(10, Some(0), 0, RowStep::By(-1)), Some(0));
+        assert_eq!(step_row(10, Some(8), 0, RowStep::By(25)), Some(9));
+        assert_eq!(step_row(10, Some(8), 0, RowStep::First), Some(0));
+        assert_eq!(step_row(10, None, 3, RowStep::Last), Some(9));
+        // rows of 18: 0..540 in sight when scrolled to 0 with 540 of height
+        assert_eq!(reveal_offset(5, 18.0, 0.0, 540.0), None);
+        assert_eq!(reveal_offset(29, 18.0, 0.0, 540.0), None, "the last one whole in sight");
+        assert_eq!(reveal_offset(30, 18.0, 0.0, 540.0), Some(18.0), "one below: the least scroll that shows it");
+        assert_eq!(reveal_offset(2, 18.0, 90.0, 540.0), Some(36.0), "one above comes to the top");
+        assert_eq!(reveal_offset(100, 18.0, 0.0, 0.0), Some(1746.0), "before the first frame: near the top");
+        assert_eq!(reveal_offset(1, 18.0, 0.0, 0.0), Some(0.0));
+    }
+
+    #[test]
+    fn select_and_filter_are_read_from_the_command_line() {
+        assert_eq!(parse_select("57"), Ok((0, 55)));
+        assert_eq!(parse_select(" 2:2 "), Ok((1, 0)));
+        for bad in ["", "1", "0:5", "x", "5,6", "2:"] {
+            let e = parse_select(bad).unwrap_err();
+            assert!(e.starts_with("[E-VIEW-SELECT]"), "{bad}: {e}");
+        }
+        assert_eq!(RowFilter::parse_strict("+target_user_name:Alice"), Ok(RowFilter { col: Some(5), text: "alice".into(), negate: false }));
+        assert_eq!(RowFilter::parse_strict("-EVENT_TYPE:logoff"), Ok(RowFilter { col: Some(2), text: "logoff".into(), negate: true }));
+        assert_eq!(RowFilter::parse_strict("10.0.0.5:445"), Ok(RowFilter { col: None, text: "10.0.0.5:445".into(), negate: false }));
+        assert_eq!(RowFilter::parse_strict("any:http://x"), Ok(RowFilter { col: None, text: "http://x".into(), negate: false }));
+        assert_eq!(RowFilter::parse_strict("+src_ip:"), Ok(RowFilter { col: Some(8), text: String::new(), negate: false }));
+        for bad in ["", "+", "-", "user:alice", "+any:", "-hostname:x"] {
+            let e = RowFilter::parse_strict(bad).unwrap_err();
+            assert!(e.starts_with("[E-VIEW-FILTER]"), "{bad}: {e}");
+        }
+        assert!(RowFilter::parse_strict("user:alice").unwrap_err().contains("target_user_name"), "the columns are named");
+    }
+
+    /// `--filter` and `--select`: the window opens in Timeline mode,
+    /// narrowed, on the row, its detail shown.
+    #[test]
+    fn the_window_opens_on_a_row_asked_for() {
+        let dir = super::super::headless::scratch("select");
+        let csv = dir.join("timeline.csv");
+        std::fs::write(&csv, format!("{}\n{}\n", crate::csv_out::HEADER, twelve().join("\n"))).unwrap();
+        let files = vec![csv.to_string_lossy().to_string()];
+        let opts = |filters: &[&str], select: Option<&str>| crate::view::Options { files: files.clone(), alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: filters.iter().map(|s| s.to_string()).collect(), select: select.map(str::to_string) };
+        let mut rig = Rig::open_with("select", &csv, opts(&["+target_user_name:alice"], Some("5")));
+        assert!(rig.v.show_table && rig.v.show_inspector);
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+        assert_eq!(rig.v.table_raw_rows().len(), 7, "alice's rows");
+        assert!(rig.sees("Line 5") && rig.sees(LONG));
+        rig.shot("opened");
+        // a row the filter leaves out is said, with its code
+        let rig = Rig::open_with("select", &csv, opts(&["+target_user_name:alice"], Some("3")));
+        assert!(rig.v.status.starts_with("[E-VIEW-SELECT]"), "{}", rig.v.status);
+        assert_eq!(rig.v.table_sel, None);
+        // before any window: what the options ask is checked
+        assert!(crate::view::check_options(&opts(&[], Some("57"))).is_ok());
+        assert!(crate::view::check_options(&opts(&["nope:x"], None)).unwrap_err().starts_with("[E-VIEW-FILTER]"));
+        assert!(crate::view::check_options(&opts(&[], Some("1"))).unwrap_err().starts_with("[E-VIEW-SELECT]"));
+        let mut o = opts(&[], None);
+        o.rows = Some("1,x".into());
+        assert!(crate::view::check_options(&o).unwrap_err().starts_with("[E-VIEW-ROWS]"));
+        o.rows = None;
+        o.renderer = Some("vulkan".into());
+        assert!(crate::view::check_options(&o).unwrap_err().starts_with("[E-VIEW-RENDERER]"));
+        o.renderer = Some("Software".into());
+        assert!(crate::view::check_options(&o).is_ok());
+    }
+
+    /// While a hunt writes the timeline no mark is written, and what was
+    /// typed stays in the box for when it ends.
+    #[test]
+    fn no_mark_while_a_hunt_writes_the_timeline() {
+        let mut rig = timeline("hunting");
+        let before = std::fs::read_to_string(&rig.csv).unwrap();
+        rig.click_row(2);
+        rig.v.row_panel.as_mut().unwrap().pending = Some(1);
+        rig.v.row_panel.as_mut().unwrap().notes = "typed during the hunt".into();
+        rig.v.job = Some(tasks::Job::idle(tasks::JobKind::Hunt));
+        rig.v.write_row_mark();
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert!(p.failed && p.msg.starts_with("[E-VIEW-MARK-HUNT]"), "{}", p.msg);
+        assert_eq!((p.pending, p.notes.as_str()), (Some(1), "typed during the hunt"));
+        assert_eq!(std::fs::read_to_string(&rig.csv).unwrap(), before);
+        // the connection's own mark is refused the same way
+        rig.v.mark_rows(0, &[(0, 2)], 1);
+        assert!(rig.v.mark_msg.starts_with("[E-VIEW-MARK-HUNT]"), "{}", rig.v.mark_msg);
+        assert_eq!(std::fs::read_to_string(&rig.csv).unwrap(), before);
+        // a job of another kind (a parse of other evidence) does not write this file
+        rig.v.job = None;
+        rig.v.write_row_mark();
+        assert!(!rig.v.row_panel.as_ref().unwrap().failed);
+        assert!(std::fs::read_to_string(&rig.csv).unwrap().contains("typed during the hunt"));
+    }
+
+    /// A row whose file is gone says so in its panel, with its code, and
+    /// the window goes on.
+    #[test]
+    fn a_row_that_cannot_be_read_says_so() {
+        let mut rig = timeline("unreadable");
+        std::fs::remove_file(&rig.csv).unwrap();
+        rig.v.table_raw_cache.clear();
+        rig.click_row(2);
+        let p = rig.v.row_panel.as_ref().unwrap();
+        assert!(p.failed && p.fields.is_empty() && p.msg.starts_with("[E-VIEW-ROW-READ]"), "{}", p.msg);
+        assert!(rig.sees("[E-VIEW-ROW-READ]"));
+        rig.frames(5);
+        rig.key(Key::ArrowDown);
+        assert_eq!(rig.v.table_sel, Some((0, 3)));
+    }
+
+    /// The look of the timeline that cannot be kept is said, not lost
+    /// without a word; kept, it is written whole.
+    #[test]
+    fn a_look_that_cannot_be_kept_is_said() {
+        let dir = super::super::headless::scratch("look");
+        let l = TableLook { font: 15.0, ..TableLook::default() };
+        let good = dir.join("settings").join("timeline.json");
+        l.save_to(&good).unwrap();
+        assert_eq!(serde_json::from_str::<TableLook>(&std::fs::read_to_string(&good).unwrap()).unwrap(), l);
+        assert_eq!(std::fs::read_dir(good.parent().unwrap()).unwrap().count(), 1, "nothing left beside it");
+        // a folder that cannot be made: a file is where it would go
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let e = l.save_to(&blocker.join("timeline.json")).unwrap_err();
+        assert!(e.starts_with("[E-VIEW-SETTINGS]") && e.contains("timeline.json"), "{e}");
+    }
+
+    /// The row of a connection's list is read whole with a click, and stays
+    /// until it is closed: its detail was only whole while the pointer was
+    /// held over it.
+    #[test]
+    fn a_row_of_a_connection_opens_whole_in_the_inspector() {
+        let mut rig = Rig::open("edge-row", &twelve());
+        rig.v.filter.view = View::All;
+        rig.v.draft.view = View::All;
+        rig.v.requery(true);
+        let k = rig.v.graph.edges.iter().position(|g| rig.v.store.hosts.name(g.dst) == "SRV04").expect("the connection to SRV04");
+        rig.v.selected = Some(Sel::Edge(k));
+        rig.v.tab = Tab::Selection;
+        rig.frames(3);
+        assert!(!rig.sees(LONG), "the list cuts the detail");
+        rig.v.open_edge_row((0, 3));
+        rig.frames(2);
+        assert!(rig.sees(LONG), "the row open shows it whole");
+        rig.hover(egui::pos2(300.0, 300.0));
+        rig.frames(20);
+        assert!(rig.sees(LONG), "with the pointer elsewhere too");
+        rig.shot("edge-row");
+        // the same click closes it
+        rig.v.open_edge_row((0, 3));
+        rig.frames(2);
+        assert!(!rig.sees(LONG));
+        // another connection picked: the row open is not of it
+        rig.v.open_edge_row((0, 3));
+        let other = rig.v.graph.edges.iter().position(|g| rig.v.store.hosts.name(g.dst) == "SRV01").unwrap();
+        rig.v.selected = Some(Sel::Edge(other));
+        rig.frames(2);
+        assert!(!rig.sees(LONG));
+    }
+
+    /// At 1280 x 720, the size of a small laptop and of a shared screen,
+    /// nothing of the bars is drawn over anything else: the tools of the
+    /// picture that do not fit wait in a menu.
+    #[test]
+    fn the_bars_fit_a_window_of_1280() {
+        use super::super::chrome::tools_that_fit;
+        assert_eq!(tools_that_fit(2000.0, 7), 7);
+        assert_eq!(tools_that_fit(452.0 + 36.0 * 7.0, 7), 7, "just room for all");
+        assert_eq!(tools_that_fit(452.0 + 36.0 * 7.0 - 1.0, 7), 5, "one place is the menu's");
+        assert_eq!(tools_that_fit(452.0 + 36.0, 7), 0, "only the menu");
+        assert_eq!(tools_that_fit(100.0, 7), 0);
+        let mut rig = Rig::open("bars", &twelve());
+        rig.v.filter.view = View::All;
+        rig.v.draft.view = View::All;
+        rig.v.requery(true);
+        rig.frames(3);
+        // at the least width the window takes, at 1280 and as it opens by itself
+        for width in [900.0, 1280.0, 1460.0, 1920.0] {
+            rig.resize(width, 720.0);
+            rig.frames(3);
+            rig.shot("graph");
+            // the widgets of the toolbar: none is drawn over another
+            let bar: Vec<egui::Rect> = rig.widgets.iter().copied().filter(|r| r.top() >= 38.0 && r.bottom() <= 80.0 && r.width() > 8.0 && r.width() < 400.0).collect();
+            assert!(bar.len() >= 9, "the toolbar's buttons were found: {}", bar.len());
+            for (i, a) in bar.iter().enumerate() {
+                for b in bar.iter().skip(i + 1) {
+                    let inside = a.contains_rect(*b) || b.contains_rect(*a);
+                    assert!(inside || !a.shrink(1.0).intersects(b.shrink(1.0)), "at {width} wide two buttons of the toolbar overlap: {a:?} and {b:?}");
+                }
+            }
+            if width >= 1460.0 {
+                assert!(bar.len() >= 19, "every tool of the picture is on the bar at {width}: {}", bar.len());
+            }
+        }
     }
 }

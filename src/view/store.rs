@@ -243,7 +243,12 @@ impl Store {
     /// `from` part of `into` (after the hunt's own address folding), chains
     /// followed to their end.
     pub fn load_with(paths: &[String], alpha: f64, merges: &[(String, String)]) -> std::io::Result<Store> {
-        let ambiguous = ambiguous_short_names(paths)?;
+        // (said with its code and its file: this first pass over the files
+        // gave the system's words alone, "No such file or directory")
+        for p in paths {
+            std::fs::File::open(p).map_err(|e| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: {}", p, e))))?;
+        }
+        let ambiguous = ambiguous_short_names(paths).map_err(|e| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: cannot be read: {}", paths.join(", "), e))))?;
         let resolved: HashMap<String, (String, u32, f64)> = ip_names_for_csv(paths, alpha).unwrap_or_default();
         let mut manual: HashMap<String, String> = merges.iter().map(|(f, i)| (f.trim().to_uppercase(), i.trim().to_uppercase())).filter(|(f, i)| !f.is_empty() && !i.is_empty() && f != i).collect();
         // follow chains: A -> B, B -> C gives A -> C
@@ -309,11 +314,19 @@ impl Store {
         let mut files = Vec::new();
         let (mut rows_total, mut rows_without_origin, mut rows_bad_time) = (0usize, 0usize, 0usize);
         for (fi, path) in paths.iter().enumerate() {
-            let meta = std::fs::metadata(path)?;
-            let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+            let cannot = |e: std::io::Error| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: {}", path, e)));
+            let meta = std::fs::metadata(path).map_err(cannot)?;
+            let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).map_err(cannot)?);
             let mut header = String::new();
-            rd.read_line(&mut header)?;
-            let layout = Layout::of(&header).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: not a masstin timeline", path)))?;
+            rd.read_line(&mut header).map_err(cannot)?;
+            let layout = Layout::of(&header).ok_or_else(|| {
+                let found = header.trim_start_matches('\u{feff}').trim_end();
+                let found: String = found.chars().take(80).collect();
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    crate::view::codes::msg(crate::view::codes::NOT_TIMELINE, format!("{}: not a masstin timeline ({}). Its first line must be the timeline's header: {}", path, if found.is_empty() { "the file is empty".to_string() } else { format!("its first line is `{}`", found) }, csv_out::HEADER)),
+                )
+            })?;
             let idx = layout.base_indices();
             let header_has_q = csv_out::header_has_q(&header);
             let first_edge = edges.len() as u32;
@@ -321,11 +334,25 @@ impl Store {
             let mut pos = header.len() as u64;
             let mut line = String::new();
             let mut rows = 0usize;
+            // the line of the file each record starts on (the header is line 1)
+            let mut file_line = 2usize;
             loop {
-                let n = csv_out::read_record(&mut rd, &mut line)?;
+                let n = csv_out::read_record(&mut rd, &mut line).map_err(|e| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: line {} cannot be read: {}", path, file_line, e))))?;
                 if n == 0 {
                     break;
                 }
+                // A quote that never closes takes every line after it into its
+                // record: the rest of the file would be one row, and the rows
+                // in it lost without a word. A masstin writer closes its quotes;
+                // this is a file cut while it was copied, or edited by hand.
+                let lines_in = line.bytes().filter(|b| *b == b'\n').count().max(1);
+                if line.bytes().filter(|b| *b == b'"').count() % 2 == 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        crate::view::codes::msg(crate::view::codes::QUOTE, format!("{}: line {} opens a quote (\") that never closes, so the {} line(s) from it to the end of the file would be read as one row. The file was cut (a copy that did not finish) or edited by hand: close the quote on that line, or take the timeline from its source again", path, file_line, lines_in)),
+                    ));
+                }
+                file_line += lines_in;
                 let at = pos;
                 pos += n as u64;
                 let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -734,80 +761,99 @@ impl Store {
         Ok(idx.iter().map(|i| i.and_then(|i| p.get(i)).map(|s| s.to_string()).unwrap_or_default()).collect())
     }
 
-    /// Write a verdict and notes on these rows: the edges here and the
-    /// files' tails. Returns how many rows were written.
+    /// A row by what it is: the row whose first columns are `key` (its 14
+    /// event columns), on the line it was (`hint`) when it is still there,
+    /// else the first such row of that file, else of the others. For a
+    /// timeline read again after something rewrote it: the row an analyst
+    /// had picked is that row, not whatever is on its old line now.
+    pub fn find_row(&self, hint: (u16, u32), key: &[String]) -> Option<(u16, u32)> {
+        let same = |fields: &[String]| fields.len() >= key.len() && fields[..key.len()] == *key;
+        if self.raw_row(hint.0, hint.1).is_ok_and(|f| same(&f)) {
+            return Some(hint);
+        }
+        let n = self.files.len() as u16;
+        let first = key.first().cloned().unwrap_or_default();
+        for f in std::iter::once(hint.0).filter(|f| *f < n).chain((0..n).filter(|f| *f != hint.0)) {
+            let layout = self.files[f as usize].layout;
+            let found = std::cell::Cell::new(false);
+            let hit = self.file_rows_where(f, &|text| {
+                // the first of them is enough; the time is in the text as it is
+                if found.get() || !text.contains(first.as_str()) {
+                    return false;
+                }
+                let mut p: Vec<Cow<str>> = Vec::with_capacity(20);
+                split_csv_into(text, &mut p);
+                let fields: Vec<&str> = p.iter().map(|c| c.as_ref()).collect();
+                let is = same(&layout.to_v19(&fields));
+                found.set(is);
+                is
+            });
+            if let Some(line) = hit.ok().and_then(|v| v.first().copied()) {
+                return Some((f, line));
+            }
+        }
+        None
+    }
+
+    /// Whether one file changed on disk since it was read (or written here).
+    pub fn file_changed(&self, file: u16) -> bool {
+        match self.files.get(file as usize) {
+            Some(f) => match std::fs::metadata(&f.path) {
+                Ok(m) => m.len() != f.len || m.modified().ok() != f.mtime,
+                Err(_) => true,
+            },
+            None => true,
+        }
+    }
+
+    /// Write a verdict and notes on these rows: the files' tails, and the
+    /// edges here. Any row of a file can be marked, with an origin (an edge
+    /// of the graph) or without one. Returns how many rows were written.
+    ///
+    /// Nothing is written, and the store is left as it was, when a row is
+    /// not of the files read (`E-VIEW-ROW-GONE`), when a file changed on
+    /// disk since it was read, so that the lines here are no longer its
+    /// lines (`E-VIEW-STALE`), when a row to mark has not the timeline's
+    /// columns (`E-VIEW-ROW-SHAPE`) or when the file cannot be written
+    /// (`E-VIEW-MARK-WRITE`).
     pub fn mark(&mut self, rows: &[(u16, u32)], verdict: u8, notes: &str) -> std::io::Result<usize> {
+        use crate::view::codes;
         // The files first, the store after: a file that cannot be written
         // (open in Excel, a share that went away) leaves the store as it
         // was, so the window never shows a mark the timeline does not hold.
-        let mut per_file: HashMap<u16, HashSet<u32>> = HashMap::new();
-        let mut marked: Vec<(usize, u16, u32)> = Vec::new();
+        let mut per_file: std::collections::BTreeMap<u16, HashSet<u32>> = std::collections::BTreeMap::new();
         for &(f, l) in rows {
-            if let Some(ei) = self.edge_at(f, l) {
-                marked.push((ei, f, l));
-                per_file.entry(f).or_default().insert(l);
+            match self.files.get(f as usize) {
+                Some(info) if (l as usize) < info.offsets.len() => {
+                    per_file.entry(f).or_default().insert(l);
+                }
+                Some(info) => return Err(codes::io(codes::ROW_GONE, format!("line {} is not in {} as it was read ({} rows): nothing written", l as u64 + 2, info.path, info.offsets.len()))),
+                None => return Err(codes::io(codes::ROW_GONE, format!("a row of a file that is not open (file {}): nothing written", f as u32 + 1))),
+            }
+        }
+        // every file as it was read, before any is written: its lines are counted from that reading
+        for fi in per_file.keys() {
+            if self.file_changed(*fi) {
+                return Err(codes::io(codes::STALE, format!("{} changed on disk since it was read, so its lines are no longer the ones shown: nothing written. Read the timeline again (Evidence > Reload from disk) and mark the row there", self.files[*fi as usize].path)));
             }
         }
         let mut written = 0usize;
         let verdict_name = VERDICT_NAMES[verdict as usize];
-        for (fi, lines) in per_file {
+        for (fi, lines) in &per_file {
+            let fi = *fi;
             let path = self.files[fi as usize].path.clone();
             // a name of this process: a hunt writing the same timeline at
             // the same moment has its own
             let tmp = Path::new(&path).with_extension(format!("csv.masstin-tmp-{}", std::process::id()));
-            let mut new_offsets: Vec<u64> = Vec::with_capacity(self.files[fi as usize].offsets.len());
-            {
-                let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path)?);
-                let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-                let mut header = String::new();
-                rd.read_line(&mut header)?;
-                let layout = Layout::of(&header).unwrap_or(Layout::V14);
-                let header_has_q = csv_out::header_has_q(&header);
-                w.write_all(csv_out::HEADER.as_bytes())?;
-                w.write_all(b"\n")?;
-                let mut pos: u64 = csv_out::HEADER.len() as u64 + 1;
-                let mut buf = String::new();
-                let mut line_no: u32 = 0;
-                loop {
-                    if csv_out::read_record(&mut rd, &mut buf)? == 0 {
-                        break;
-                    }
-                    let line = buf.trim_end_matches(['\r', '\n']);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    new_offsets.push(pos);
-                    let out: String = if layout == Layout::V19 {
-                        match base_prefix_len(line) {
-                            Some(k) => {
-                                let mut p: Vec<Cow<str>> = Vec::with_capacity(20);
-                                split_csv_into(line, &mut p);
-                                let g = |i: usize| p.get(i).map(|s| s.to_string()).unwrap_or_default();
-                                let (v, n) = if lines.contains(&line_no) {
-                                    (verdict_name.to_string(), notes.to_string())
-                                } else {
-                                    (g(17), g(18))
-                                };
-                                let score = if header_has_q { csv_out::score_of_text(&g(15), true).map(|s| s.to_string()).unwrap_or_default() } else { g(15) };
-                                format!("{}{}", &line[..k], csv_out::tail(&g(14), &score, &g(16), &v, &n))
-                            }
-                            None => line.to_string(),
-                        }
-                    } else {
-                        let mut p: Vec<Cow<str>> = Vec::with_capacity(20);
-                        split_csv_into(line, &mut p);
-                        let base: Vec<String> = layout.to_v19(&p.iter().map(|s| s.as_ref()).collect::<Vec<&str>>())[..14].iter().map(|s| csv_out::q(s)).collect();
-                        let (v, n) = if lines.contains(&line_no) { (verdict_name, notes) } else { ("", "") };
-                        format!("{}{}", base.join(","), csv_out::tail("", "", "", v, n))
-                    };
-                    w.write_all(out.as_bytes())?;
-                    w.write_all(b"\n")?;
-                    pos += out.len() as u64 + 1;
-                    line_no += 1;
+            let expected = self.files[fi as usize].offsets.len();
+            let new_offsets = match rewrite_marked(Path::new(&path), &tmp, lines, verdict_name, notes, expected) {
+                Ok(o) => o,
+                Err(e) => {
+                    // nothing of the attempt is left next to the timeline
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(if codes::of(&e.to_string()).is_some() { e } else { codes::io(codes::MARK_WRITE, format!("{}: {}", path, e)) });
                 }
-                w.flush()?;
-            }
-            replace_file(&tmp, Path::new(&path))?;
+            };
             let meta = std::fs::metadata(&path)?;
             let f = &mut self.files[fi as usize];
             f.len = meta.len();
@@ -816,16 +862,84 @@ impl Store {
             f.offsets = new_offsets;
             written += lines.len();
         }
-        for (ei, f, l) in marked {
-            self.edges[ei].verdict = verdict;
-            if notes.is_empty() {
-                self.notes.remove(&(f, l));
-            } else {
-                self.notes.insert((f, l), notes.to_string());
+        for &(f, l) in rows {
+            if let Some(ei) = self.edge_at(f, l) {
+                self.edges[ei].verdict = verdict;
+                if notes.is_empty() {
+                    self.notes.remove(&(f, l));
+                } else {
+                    self.notes.insert((f, l), notes.to_string());
+                }
             }
         }
         Ok(written)
     }
+}
+
+/// A timeline written again into `tmp` with a verdict and notes on these
+/// lines, and put in its place. Gives where each row starts in the new file.
+fn rewrite_marked(path: &Path, tmp: &Path, lines: &HashSet<u32>, verdict_name: &str, notes: &str, expected: usize) -> std::io::Result<Vec<u64>> {
+    use crate::view::codes;
+    let mut new_offsets: Vec<u64> = Vec::with_capacity(expected);
+    {
+        let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(tmp)?);
+        let mut header = String::new();
+        rd.read_line(&mut header)?;
+        let layout = Layout::of(&header).unwrap_or(Layout::V14);
+        let header_has_q = csv_out::header_has_q(&header);
+        w.write_all(csv_out::HEADER.as_bytes())?;
+        w.write_all(b"\n")?;
+        let mut pos: u64 = csv_out::HEADER.len() as u64 + 1;
+        let mut buf = String::new();
+        let mut line_no: u32 = 0;
+        loop {
+            if csv_out::read_record(&mut rd, &mut buf)? == 0 {
+                break;
+            }
+            let line = buf.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            new_offsets.push(pos);
+            let out: String = if layout == Layout::V19 {
+                match base_prefix_len(line) {
+                    Some(k) => {
+                        let mut p: Vec<Cow<str>> = Vec::with_capacity(20);
+                        split_csv_into(line, &mut p);
+                        let g = |i: usize| p.get(i).map(|s| s.to_string()).unwrap_or_default();
+                        let (v, n) = if lines.contains(&line_no) {
+                            (verdict_name.to_string(), notes.to_string())
+                        } else {
+                            (g(17), g(18))
+                        };
+                        let score = if header_has_q { csv_out::score_of_text(&g(15), true).map(|s| s.to_string()).unwrap_or_default() } else { g(15) };
+                        format!("{}{}", &line[..k], csv_out::tail(&g(14), &score, &g(16), &v, &n))
+                    }
+                    // a row that has not the 14 event columns: it has no tail to write on
+                    None if lines.contains(&line_no) => return Err(codes::io(codes::ROW_SHAPE, format!("line {} of {} has not the timeline's columns, so it has no verdict or notes to write: nothing written", line_no as u64 + 2, path.display()))),
+                    None => line.to_string(),
+                }
+            } else {
+                let mut p: Vec<Cow<str>> = Vec::with_capacity(20);
+                split_csv_into(line, &mut p);
+                let base: Vec<String> = layout.to_v19(&p.iter().map(|s| s.as_ref()).collect::<Vec<&str>>())[..14].iter().map(|s| csv_out::q(s)).collect();
+                let (v, n) = if lines.contains(&line_no) { (verdict_name, notes) } else { ("", "") };
+                format!("{}{}", base.join(","), csv_out::tail("", "", "", v, n))
+            };
+            w.write_all(out.as_bytes())?;
+            w.write_all(b"\n")?;
+            pos += out.len() as u64 + 1;
+            line_no += 1;
+        }
+        w.flush()?;
+    }
+    // the same rows as when it was read: else a line here is another row there
+    if new_offsets.len() != expected {
+        return Err(codes::io(codes::STALE, format!("{} has {} rows now and had {} when it was read: nothing written. Read the timeline again", path.display(), new_offsets.len(), expected)));
+    }
+    replace_file(tmp, path)?;
+    Ok(new_offsets)
 }
 
 /// A host / user pattern: `*` wildcards, case-insensitive, `!` negates.
@@ -1235,5 +1349,167 @@ mod tests {
         let again = Store::load(&[p], 0.05).unwrap();
         assert_eq!(again.edges[1].verdict, verdict_code("suspicious"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A folder of one test, and a timeline of these rows in it.
+    fn timeline_in(name: &str, rows: &[String]) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("masstin-store-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timeline.csv");
+        std::fs::write(&path, format!("{}\n{}\n", csv_out::HEADER, rows.join("\n"))).unwrap();
+        (dir, path.to_string_lossy().to_string())
+    }
+
+    fn code_of(e: &std::io::Error) -> Option<&'static str> {
+        crate::view::codes::of(&e.to_string())
+    }
+
+    /// What is not a timeline is refused with a code that says which way:
+    /// no file, an empty one, another CSV; a byte order mark is not a fault.
+    #[test]
+    fn a_file_that_is_not_a_timeline_says_how() {
+        use crate::view::codes;
+        let (dir, _) = timeline_in("kinds", &[]);
+        let at = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_string_lossy().to_string()
+        };
+        let e = Store::load(&[dir.join("missing.csv").to_string_lossy().to_string()], 0.05).err().unwrap();
+        assert_eq!(code_of(&e), Some(codes::OPEN), "{e}");
+        let e = Store::load(&[at("empty.csv", "")], 0.05).err().unwrap();
+        assert_eq!(code_of(&e), Some(codes::NOT_TIMELINE));
+        assert!(e.to_string().contains("the file is empty"), "{e}");
+        let e = Store::load(&[at("other.csv", "name,value\na,1\n")], 0.05).err().unwrap();
+        assert_eq!(code_of(&e), Some(codes::NOT_TIMELINE));
+        assert!(e.to_string().contains("`name,value`") && e.to_string().contains("time_created"), "{e}");
+        // bytes that are not text
+        let p = dir.join("binary.csv");
+        std::fs::write(&p, [csv_out::HEADER.as_bytes(), b"\n", &[0xff, 0xfe, 0x00, b'\n']].concat()).unwrap();
+        let e = Store::load(&[p.to_string_lossy().to_string()], 0.05).err().unwrap();
+        assert_eq!(code_of(&e), Some(codes::OPEN), "{e}");
+        assert!(e.to_string().contains("binary.csv"), "{e}");
+        // a header alone is a timeline with no rows
+        let s = Store::load(&[at("header.csv", &format!("{}\n", csv_out::HEADER))], 0.05).unwrap();
+        assert_eq!((s.rows_total, s.edges.len()), (0, 0));
+        // a byte order mark, Windows line ends, the names in quotes: read, and marked where it should
+        let bom = at("bom.csv", &format!("\u{feff}{}\r\n{}\r\n{}\r\n", csv_out::HEADER, row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,"), row(5, 10, "WS01", "SRV02", "alice", "SUCCESSFUL_LOGON", ",,,,,")));
+        let mut s = Store::load(&[bom.clone()], 0.05).unwrap();
+        assert_eq!((s.rows_total, s.edges.len()), (2, 2));
+        assert_eq!(s.raw_row(0, 1).unwrap()[1], "SRV02");
+        assert_eq!(s.mark(&[(0, 1)], verdict_code("benign"), "ok").unwrap(), 1);
+        assert_eq!(s.raw_row(0, 1).unwrap()[17..], ["benign".to_string(), "ok".to_string()]);
+        assert_eq!(s.raw_row(0, 0).unwrap()[17], "");
+        let again = Store::load(&[bom], 0.05).unwrap();
+        assert_eq!(again.edges[1].verdict, verdict_code("benign"));
+        // a row with fewer columns than the timeline's, a row that is only commas, a very long field: rows, not faults
+        let odd = at("odd.csv", &format!("{}\n{}\nshort,row\n,,,,,,,,,,,,,,,,,,\n{}\n", csv_out::HEADER, row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,"), row(5, 11, "WS01", &"X".repeat(100_000), "alice", "SUCCESSFUL_LOGON", ",,,,,")));
+        let s = Store::load(&[odd], 0.05).unwrap();
+        assert_eq!((s.rows_total, s.edges.len()), (4, 2));
+        assert_eq!(s.raw_row(0, 1).unwrap()[..2], ["short".to_string(), "row".to_string()]);
+        assert_eq!(s.raw_row(0, 3).unwrap()[1].len(), 100_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quote that never closes would take the rest of the file into one
+    /// row: the timeline is refused, with the line the quote opens on.
+    #[test]
+    fn a_quote_that_never_closes_is_said_with_its_line() {
+        use crate::view::codes;
+        let rows = [row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,"), row(5, 10, "WS01", "SRV02", "alice", "SUCCESSFUL_LOGON", ",,,,,\"a note that was cut"), row(5, 11, "WS01", "SRV03", "alice", "SUCCESSFUL_LOGON", ",,,,,"), row(5, 12, "WS01", "SRV04", "alice", "SUCCESSFUL_LOGON", ",,,,,")];
+        let (dir, path) = timeline_in("quote", &rows);
+        let e = Store::load(&[path.clone()], 0.05).err().unwrap();
+        assert_eq!(code_of(&e), Some(codes::QUOTE), "{e}");
+        assert!(e.to_string().contains("line 3 opens a quote") && e.to_string().contains("the 3 line(s)"), "{e}");
+        // a note of two lines closes its quote: it is one row, and the next line counts from after it
+        let rows = [row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,\"two\nlines\""), row(5, 10, "WS01", "SRV02", "alice", "SUCCESSFUL_LOGON", ",,,,,\"cut")];
+        std::fs::write(&path, format!("{}\n{}\n", csv_out::HEADER, rows.join("\n"))).unwrap();
+        let e = Store::load(&[path], 0.05).err().unwrap();
+        assert!(e.to_string().contains("line 4 opens a quote"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mark is written on any row of the file, an edge of the graph or
+    /// not, and on none when a row asked for is not there, has not the
+    /// timeline's columns, or the file is not the one that was read.
+    #[test]
+    fn a_mark_is_written_whole_or_not_at_all() {
+        use crate::view::codes;
+        let rows = [row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,"), row(5, 10, "", "SRV01", "alice", "LOGOFF", ",,,,,"), "short,row".to_string(), row(5, 12, "WS01", "SRV04", "alice", "SUCCESSFUL_LOGON", ",,,,,")];
+        let (dir, path) = timeline_in("marks", &rows);
+        let mut s = Store::load(&[path.clone()], 0.05).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let untouched = |s: &Store| {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert!(s.edges.iter().all(|e| e.verdict == V_NONE) && s.notes.is_empty());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left next to the timeline");
+        };
+        // a line the file does not have, alone or among good ones
+        let e = s.mark(&[(0, 0), (0, 9)], 1, "x").unwrap_err();
+        assert_eq!(code_of(&e), Some(codes::ROW_GONE), "{e}");
+        assert!(e.to_string().contains("line 11"), "{e}");
+        untouched(&s);
+        let e = s.mark(&[(3, 0)], 1, "x").unwrap_err();
+        assert_eq!(code_of(&e), Some(codes::ROW_GONE), "{e}");
+        untouched(&s);
+        // a row with two columns has no verdict to write
+        let e = s.mark(&[(0, 0), (0, 2)], 1, "x").unwrap_err();
+        assert_eq!(code_of(&e), Some(codes::ROW_SHAPE), "{e}");
+        assert!(e.to_string().contains("line 4"), "{e}");
+        untouched(&s);
+        // a row with no origin is no edge, and is marked
+        assert!(s.edge_at(0, 1).is_none());
+        assert_eq!(s.mark(&[(0, 1), (0, 3)], 3, "the admin, on call").unwrap(), 2);
+        let after = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = after.lines().collect();
+        assert!(lines[2].ends_with(",benign,\"the admin, on call\"") && lines[4].ends_with(",benign,\"the admin, on call\""), "{after}");
+        assert_eq!(lines[3], "short,row", "a row that is not marked is written as it was");
+        assert!(lines[1].ends_with(",,,,,"));
+        assert_eq!(s.edges[1].verdict, 3);
+        assert!(!s.changed(), "its own writing is not a change by another");
+        // the file changed under the store: the same size is not enough to be the same
+        let swapped = after.replacen("SRV04", "SRV05", 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, &swapped).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(later));
+        assert!(s.file_changed(0) && s.changed());
+        let e = s.mark(&[(0, 0)], 1, "x").unwrap_err();
+        assert_eq!(code_of(&e), Some(codes::STALE), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), swapped);
+        assert_eq!(s.edges[0].verdict, V_NONE);
+        // found again by what it is
+        let s = Store::load(&[path.clone()], 0.05).unwrap();
+        let key: Vec<String> = s.raw_row(0, 0).unwrap()[..14].to_vec();
+        assert_eq!(s.find_row((0, 3), &key), Some((0, 0)), "not on the line given: looked for");
+        assert_eq!(s.find_row((0, 0), &key), Some((0, 0)));
+        assert_eq!(s.find_row((7, 0), &key), Some((0, 0)), "a file that is not open: the others");
+        let mut gone = key.clone();
+        gone[1] = "SRV99".into();
+        assert_eq!(s.find_row((0, 0), &gone), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A timeline in a folder that cannot be written keeps its rows as they
+    /// were, and the mark is said not to be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_timeline_that_cannot_be_written_says_so() {
+        use crate::view::codes;
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = timeline_in("readonly", &[row(5, 9, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", ",,,,,")]);
+        let mut s = Store::load(&[path.clone()], 0.05).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = s.mark(&[(0, 0)], 1, "x");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (whoever runs the tests as root writes anywhere: nothing to see then)
+        if let Err(e) = r {
+            assert_eq!(code_of(&e), Some(codes::MARK_WRITE), "{e}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(s.edges[0].verdict, V_NONE);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

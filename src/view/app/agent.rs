@@ -120,6 +120,14 @@ fn window_arguments(folder: &str, events: &[String]) -> Result<Vec<String>, Stri
     Ok(a)
 }
 
+/// agentc00pr's window, started and left to itself.
+fn start_window(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+    let mut win = std::process::Command::new(exe);
+    win.args(args);
+    win.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    win.spawn().map(|_| ()).map_err(|e| crate::view::codes::msg(crate::view::codes::AGENT_FAILED, format!("agentc00pr's window did not start ({}): {}", exe.display(), e)))
+}
+
 pub(super) struct AgentDialog {
     /// the events agentc00pr's window opens on once the case is settled
     /// (a connection, or the rows picked); empty: the whole timeline
@@ -280,7 +288,7 @@ impl Viewer {
             }
         }
         if events.is_empty() {
-            self.status = format!("{}: no row with a time and a destination to show in agentc00pr", what);
+            self.status = crate::view::codes::msg(crate::view::codes::AGENT_NOTHING, format!("{}: no row with a time and a destination to show in agentc00pr", what));
             return;
         }
         let exe = find_agentc00pr();
@@ -292,12 +300,7 @@ impl Viewer {
         match (exe, folder) {
             (Some(exe), Some(folder)) => {
                 let n = events.len();
-                let started = window_arguments(&folder, &events).and_then(|args| {
-                    let mut win = std::process::Command::new(&exe);
-                    win.args(&args);
-                    win.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-                    win.spawn().map(|_| ()).map_err(|e| format!("agentc00pr's window did not start: {}", e))
-                });
+                let started = window_arguments(&folder, &events).and_then(|args| start_window(&exe, &args));
                 self.status = match started {
                     Ok(()) => format!("agentc00pr opened on {}, on the {} event(s) of {}{}", folder, n, what, if unnamed > 0 { format!(" ({} row(s) without a time or a destination left out)", unnamed) } else { String::new() }),
                     Err(e) => e,
@@ -317,9 +320,12 @@ impl Viewer {
     /// Put the open timelines into the case and open agentc00pr on it.
     pub(super) fn agent_go(&mut self) {
         let Some(d) = self.agent.as_mut() else { return };
-        let Some(exe) = d.exe.clone() else { return };
+        let Some(exe) = d.exe.clone() else {
+            d.msg = crate::view::codes::msg(crate::view::codes::AGENT_MISSING, "agentc00pr was not found next to masstin nor on the PATH: put it there, or open this window from agentc00pr");
+            return;
+        };
         if self.files.is_empty() {
-            d.msg = "No timeline is open: there is nothing to take to agentc00pr".into();
+            d.msg = crate::view::codes::msg(crate::view::codes::AGENT_NOTHING, "No timeline is open: there is nothing to take to agentc00pr");
             return;
         }
         let (folder, new_name) = if d.new_case {
@@ -377,7 +383,7 @@ impl Viewer {
                     text.lines().filter(|l| l.contains("added from the timeline's ingest record")).count()
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(format!("agentc00pr did not start: {}", e)));
+                    let _ = tx.send(Err(crate::view::codes::msg(crate::view::codes::AGENT_FAILED, format!("agentc00pr did not start: {}", e))));
                     return;
                 }
             };
@@ -614,5 +620,30 @@ mod tests {
         let t = ["D:\\c\\a.csv".to_string(), "D:\\c\\b.csv".to_string()];
         assert_eq!(add_arguments("D:\\cases\\x", Some("x"), &t), vec!["--case", "D:\\cases\\x", "--new-case", "x", "--add", "D:\\c\\a.csv", "--add", "D:\\c\\b.csv", "--scan"]);
         assert_eq!(add_arguments("D:\\cases\\y", None, &t[..1]), vec!["--case", "D:\\cases\\y", "--add", "D:\\c\\a.csv", "--scan"]);
+    }
+
+    /// What cannot be handed to agentc00pr is said with its code: no
+    /// agentc00pr, nothing to hand, a window that does not start.
+    #[test]
+    fn a_hand_over_that_cannot_be_done_says_why() {
+        use super::super::headless::{row, Rig};
+        // a row with no destination names no event
+        let mut rig = Rig::open("agent-codes", &[row(1, 10, "WS01", "", "alice", "SUCCESSFUL_LOGON", "", ",,,,"), row(2, 10, "WS01", "SRV01", "alice", "SUCCESSFUL_LOGON", "", ",,,,")]);
+        rig.v.rows_to_agentc00pr(&[(0, 0)], "line 2");
+        assert!(rig.v.status.starts_with("[E-VIEW-AGENT-NOTHING]"), "{}", rig.v.status);
+        assert!(rig.v.agent.is_none(), "no dialog for nothing");
+        // no agentc00pr on this machine
+        let dialog = |exe: Option<PathBuf>| AgentDialog { events: Vec::new(), link: None, exe, cases: Vec::new(), new_case: true, name: "case".into(), parent: String::new(), pick: 0, msg: String::new(), rx: None };
+        rig.v.agent = Some(dialog(None));
+        rig.v.agent_go();
+        assert!(rig.v.agent.as_ref().unwrap().msg.starts_with("[E-VIEW-AGENT-MISSING]"));
+        // no timeline open
+        rig.v.files.clear();
+        rig.v.agent = Some(dialog(Some(PathBuf::from("agentc00pr-that-is-not-there"))));
+        rig.v.agent_go();
+        assert!(rig.v.agent.as_ref().unwrap().msg.starts_with("[E-VIEW-AGENT-NOTHING]"));
+        // a program that does not start
+        let e = start_window(std::path::Path::new("agentc00pr-that-is-not-there"), &["--case".to_string(), "x".to_string()]).unwrap_err();
+        assert!(e.starts_with("[E-VIEW-AGENT-FAILED]") && e.contains("agentc00pr-that-is-not-there"), "{e}");
     }
 }

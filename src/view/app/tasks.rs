@@ -255,6 +255,14 @@ impl MergeForm {
 }
 
 impl Job {
+    /// A job that is under way and does nothing, for the tests of what the
+    /// window refuses while one runs.
+    #[cfg(test)]
+    pub(super) fn idle(kind: JobKind) -> Job {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Job { kind, title: String::new(), command: String::new(), started: std::time::Instant::now(), ended: None, log: Vec::new(), full: Vec::new(), full_dropped: 0, log_path: None, log_file: None, rx, done: None, progress: Progress::default(), child: Arc::new(Mutex::new(None)), open: Vec::new(), add: false, past_banner: false, prelude: Vec::new(), stopped: false, autoclose_at: None }
+    }
+
     /// Seconds it has run, or ran.
     pub fn elapsed(&self) -> f32 {
         self.ended.unwrap_or_else(std::time::Instant::now).duration_since(self.started).as_secs_f32()
@@ -490,7 +498,9 @@ impl Viewer {
         match rx.try_recv() {
             Ok(Ok(store)) => {
                 self.hunt_loading = None;
-                self.store = store;
+                // (the rows the timeline had read are of the file before the
+                // hunt: they showed its columns empty after it)
+                self.adopt_store(store);
                 self.remembered.clear();
                 self.draft.view = View::Findings;
                 self.requery(false);

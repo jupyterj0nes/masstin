@@ -437,8 +437,7 @@ impl Viewer {
             what,
             Box::new(move |v: &mut Viewer, r: Result<Store, String>| match r {
                 Ok(s) => {
-                    v.table_raw_cache.clear();
-                    v.store = s;
+                    v.adopt_store(s);
                     v.files = files;
                     v.merges = merges;
                     if let Some(vf) = own {

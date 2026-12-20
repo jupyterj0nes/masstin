@@ -62,8 +62,7 @@ impl Viewer {
             what,
             Box::new(move |v: &mut Viewer, r: Result<Store, String>| match r {
                 Ok(s) => {
-                    v.store = s;
-                    v.table_raw_cache.clear();
+                    v.adopt_store(s);
                     then(v, Ok(()))
                 }
                 Err(e) => then(v, Err(e)),

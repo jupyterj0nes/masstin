@@ -9,6 +9,7 @@
 
 mod app;
 mod case;
+pub(crate) mod codes;
 mod devices;
 mod draw;
 pub(crate) mod icons;
@@ -38,6 +39,10 @@ pub struct Options {
     /// the case file (`.masstin`) to open or start; a `.masstin` among the
     /// files is taken as this
     pub case: Option<String>,
+    /// open in Timeline mode with these filters on its rows (`--filter`)
+    pub filters: Vec<String>,
+    /// open in Timeline mode on this row, its detail shown (`--select`)
+    pub select: Option<String>,
 }
 
 /// What draws the window.
@@ -151,9 +156,114 @@ pub(crate) fn window_title(case: &Option<String>, files: &[String]) -> String {
     }
 }
 
+/// What is said of a `--renderer` that is neither of the two.
+pub(crate) fn renderer_unknown(asked: &str) -> String {
+    codes::msg(codes::RENDERER, format!("unknown renderer '{}': glow (OpenGL) or software (the CPU)", asked))
+}
+
+/// What `--filter`, `--select`, `--rows` and `--renderer` ask, read before
+/// anything is opened: a mistake in them is said on the console, with its
+/// code, and no window comes up half asked for.
+pub fn check_options(opts: &Options) -> Result<(), String> {
+    for f in &opts.filters {
+        app::check_filter(f)?;
+    }
+    if let Some(s) = &opts.select {
+        app::check_select(s)?;
+    }
+    if let Some(r) = &opts.rows {
+        app::parse_rows(r)?;
+    }
+    for e in &opts.events {
+        app::check_event(e)?;
+    }
+    if let Some(r) = opts.renderer.as_deref().map(|r| r.trim().to_ascii_lowercase()) {
+        if !matches!(r.as_str(), "" | "software" | "soft" | "cpu" | "glow" | "opengl") {
+            return Err(renderer_unknown(&r));
+        }
+    }
+    Ok(())
+}
+
+/// `-a mark`: a verdict and notes written on rows of timelines, as the
+/// window writes them. `rows` is `--rows` (`12,57` or `N:LINE`), `verdict`
+/// one of `suspicious`, `confirmed`, `benign`, `none`; a `None` keeps what
+/// each row has. Gives what was done, in a sentence.
+pub fn mark_rows(files: &[String], rows: &str, verdict: Option<&str>, notes: Option<&str>) -> Result<String, String> {
+    use store::{verdict_code, VERDICT_NAMES};
+    if rows.trim().is_empty() {
+        return Err(codes::msg(codes::MARK_NOTHING, "mark: no row given. Name the rows by their line in the file with --rows LINE,LINE (the header is line 1, the first row 2)"));
+    }
+    if verdict.is_none() && notes.is_none() {
+        return Err(codes::msg(codes::MARK_NOTHING, "mark: nothing to write. Give --verdict suspicious|confirmed|benign|none, --notes TEXT, or both"));
+    }
+    let rows = app::parse_rows(rows)?;
+    let verdict: Option<u8> = match verdict.map(|v| v.trim().to_ascii_lowercase()) {
+        None => None,
+        Some(v) if matches!(v.as_str(), "none" | "clear" | "") => Some(0),
+        Some(v) => match VERDICT_NAMES.iter().position(|n| !n.is_empty() && *n == v) {
+            Some(k) => Some(k as u8),
+            None => return Err(codes::msg(codes::MARK_VERDICT, format!("mark: `{}` is not a verdict. It is one of suspicious, confirmed, benign, or none to take it off", v))),
+        },
+    };
+    if let Some(n) = notes {
+        if n.contains(['\n', '\r']) {
+            return Err(codes::msg(codes::MARK_NOTE, "mark: the notes have a line break. A note is one line of the timeline: write it in one"));
+        }
+    }
+    let mut store = open_store(files)?;
+    // what each row keeps of what was not given, so rows that keep the same go in one writing
+    let mut groups: Vec<((u8, String), Vec<(u16, u32)>)> = Vec::new();
+    for &row in &rows {
+        let (v, n) = match (verdict, notes) {
+            (Some(v), Some(n)) => (v, n.trim().to_string()),
+            (v, n) => {
+                let fields = store.raw_row(row.0, row.1).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        codes::msg(codes::ROW_GONE, format!("mark: line {} is not in the timeline{} ({} rows): nothing written", row.1 as u64 + 2, if files.len() > 1 { format!(" number {}", row.0 + 1) } else { String::new() }, store.file_rows(row.0)))
+                    } else {
+                        codes::msg(codes::ROW_READ, format!("mark: line {} cannot be read: {}", row.1 as u64 + 2, e))
+                    }
+                })?;
+                (v.unwrap_or_else(|| verdict_code(fields.get(17).map_or("", |s| s.trim()))), n.map(|n| n.trim().to_string()).unwrap_or_else(|| fields.get(18).cloned().unwrap_or_default()))
+            }
+        };
+        match groups.iter_mut().find(|(k, _)| *k == (v, n.clone())) {
+            Some((_, list)) => list.push(row),
+            None => groups.push(((v, n), vec![row])),
+        }
+    }
+    let mut written = 0usize;
+    for ((v, n), list) in &groups {
+        written += store.mark(list, *v, n).map_err(|e| e.to_string())?;
+    }
+    let what = match (verdict, notes) {
+        (Some(0), None) => "the verdict taken off".to_string(),
+        (Some(v), None) => format!("verdict {}", VERDICT_NAMES[v as usize]),
+        (None, Some(_)) => "the notes".to_string(),
+        (Some(0), Some(_)) => "the verdict taken off, and the notes".to_string(),
+        (Some(v), Some(_)) => format!("verdict {} and the notes", VERDICT_NAMES[v as usize]),
+        (None, None) => String::new(),
+    };
+    Ok(format!("{} row(s) written: {}", written, what))
+}
+
+/// The timelines read for a command that does what the window does, with
+/// the code of what went wrong: no file, or not a timeline.
+fn open_store(files: &[String]) -> Result<store::Store, String> {
+    if files.is_empty() {
+        return Err(codes::msg(codes::OPEN, "no timeline given: name it with -f"));
+    }
+    store::Store::load(files, 0.05).map_err(|e| {
+        let text = e.to_string();
+        if codes::of(&text).is_some() { text } else { codes::msg(codes::OPEN, text) }
+    })
+}
+
 /// Open the window; returns when it is closed.
 pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     let clock = std::time::Instant::now();
+    check_options(&opts)?;
     if opts.case.is_none() {
         if let Some(k) = opts.files.iter().position(|f| case::is_case(f)) {
             opts.case = Some(opts.files.remove(k));
@@ -216,7 +326,7 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         "software" | "soft" | "cpu" => (Backend::Software, "asked for".to_string()),
         "glow" | "opengl" => (Backend::Glow, String::new()),
         "" => pick_renderer(),
-        other => return Err(Box::from(format!("unknown renderer '{}': glow (OpenGL) or software (the CPU)", other))),
+        other => return Err(Box::from(renderer_unknown(other))),
     };
     let app_opts = opts;
     match backend {
@@ -280,4 +390,78 @@ mod cores_tests {
         assert!(layout_worker_pays(4) && layout_worker_pays(12));
         assert!(!layout_worker_pays(2) && !layout_worker_pays(3));
     }
+
+/// `-a mark`: what the window's Mark does, from a console.
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    fn timeline(name: &str) -> (std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("masstin-mark-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timeline.csv");
+        let row = |day: u32, dst: &str, tail: &str| format!("2026-01-{:02}T10:00:00Z,{},SUCCESSFUL_LOGON,4624,3,alice,CORP,WS01,,,,0x1,,Security.evtx,{}", day, dst, tail);
+        let body = [crate::csv_out::HEADER.to_string(), row(1, "SRV01", ",,,,"), row(2, "SRV02", ",,,suspicious,first look"), row(3, "SRV03", "significant,40,rare,,")].join("\n");
+        std::fs::write(&path, format!("{}\n", body)).unwrap();
+        (dir, vec![path.to_string_lossy().to_string()])
+    }
+
+    fn tails(files: &[String]) -> Vec<String> {
+        std::fs::read_to_string(&files[0]).unwrap().lines().skip(1).map(|l| l.split("Security.evtx,").nth(1).unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn rows_are_marked_from_the_command_line() {
+        let (dir, files) = timeline("ok");
+        // both: written on the rows named and on no other
+        let said = mark_rows(&files, "2,4", Some("confirmed"), Some("lateral movement, ticket 12")).unwrap();
+        assert_eq!(said, "2 row(s) written: verdict confirmed and the notes");
+        assert_eq!(tails(&files), [",,,confirmed,\"lateral movement, ticket 12\"", ",,,suspicious,first look", "significant,40,rare,confirmed,\"lateral movement, ticket 12\""]);
+        // the verdict alone: each row keeps its notes
+        mark_rows(&files, "2,3", Some("Benign"), None).unwrap();
+        assert_eq!(tails(&files)[..2], [",,,benign,\"lateral movement, ticket 12\"", ",,,benign,first look"]);
+        // the notes alone: each row keeps its verdict
+        mark_rows(&files, "3,4", None, Some("checked")).unwrap();
+        assert_eq!(tails(&files)[1..], [",,,benign,checked", "significant,40,rare,confirmed,checked"]);
+        // none takes the verdict off, an empty text the notes
+        assert_eq!(mark_rows(&files, "1:3", Some("none"), Some("")).unwrap(), "1 row(s) written: the verdict taken off, and the notes");
+        assert_eq!(tails(&files)[1], ",,,,");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_made_says_why_and_writes_nothing() {
+        let (dir, files) = timeline("refused");
+        let before = std::fs::read_to_string(&files[0]).unwrap();
+        let code = |r: Result<String, String>| codes::of(&r.unwrap_err()).unwrap_or("no code");
+        assert_eq!(code(mark_rows(&files, "", Some("benign"), None)), codes::MARK_NOTHING);
+        assert_eq!(code(mark_rows(&files, "2", None, None)), codes::MARK_NOTHING);
+        assert_eq!(code(mark_rows(&files, "2", Some("malicious"), None)), codes::MARK_VERDICT);
+        assert_eq!(code(mark_rows(&files, "2", None, Some("two\nlines"))), codes::MARK_NOTE);
+        assert_eq!(code(mark_rows(&files, "1", Some("benign"), None)), codes::ROWS_OPTION, "line 1 is the header");
+        assert_eq!(code(mark_rows(&files, "2,x", Some("benign"), None)), codes::ROWS_OPTION);
+        assert_eq!(code(mark_rows(&files, "2,9", Some("benign"), Some("x"))), codes::ROW_GONE);
+        assert_eq!(code(mark_rows(&files, "9", Some("benign"), None)), codes::ROW_GONE);
+        assert_eq!(code(mark_rows(&files, "2:2", Some("benign"), Some("x"))), codes::ROW_GONE, "there is no second timeline");
+        assert_eq!(code(mark_rows(&[], "2", Some("benign"), None)), codes::OPEN);
+        assert_eq!(code(mark_rows(&[dir.join("no.csv").to_string_lossy().to_string()], "2", Some("benign"), None)), codes::OPEN);
+        let other = dir.join("other.csv");
+        std::fs::write(&other, "a,b\n1,2\n").unwrap();
+        assert_eq!(code(mark_rows(&[other.to_string_lossy().to_string()], "2", Some("benign"), None)), codes::NOT_TIMELINE);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), before, "nothing written by any of them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_options_of_the_window_are_checked_before_it_opens() {
+        let opts = |events: &[&str], renderer: Option<&str>| Options { files: Vec::new(), alpha: 0.05, focus: None, rows: None, events: events.iter().map(|s| s.to_string()).collect(), start: None, end: None, renderer: renderer.map(str::to_string), case: None, filters: Vec::new(), select: None };
+        assert!(check_options(&opts(&["2026-01-03 10:00:00,alice,WS01,SRV01", ",alice,,SRV01"], None)).is_ok());
+        for bad in ["alice", ",,,", "yesterday,alice,WS01,SRV01"] {
+            assert_eq!(codes::of(&check_options(&opts(&[bad], None)).unwrap_err()), Some(codes::EVENT_OPTION), "{bad}");
+        }
+        assert_eq!(codes::of(&check_options(&opts(&[], Some("directx"))).unwrap_err()), Some(codes::RENDERER));
+        assert!(check_options(&opts(&[], Some("glow"))).is_ok());
+    }
+}
 }
