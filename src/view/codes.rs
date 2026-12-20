@@ -60,6 +60,10 @@ pub const STATE_ADOPT: &str = crate::timeline_file::E_ADOPT;
 pub const STATE_BUSY: &str = crate::timeline_file::E_BUSY;
 /// `-a state --part` that names no part kept.
 pub const STATE_PART: &str = crate::timeline_file::E_PART;
+/// The file under the name a timeline would use is another timeline's.
+pub const STATE_OTHER: &str = crate::timeline_file::E_OTHER;
+/// A warning: the folder of the file gives no file locks (a network share).
+pub const STATE_NOLOCK: &str = crate::timeline_file::E_NOLOCK;
 /// A timeline that takes more memory than the machine has free.
 pub const MEMORY: &str = "E-VIEW-MEMORY";
 /// OpenGL could not open the window and the CPU could not draw it either.
@@ -93,6 +97,8 @@ pub const ALL: &[(&str, &str)] = &[
     (STATE_ADOPT, "a file of an older version could not be taken into the one file"),
     (STATE_BUSY, "another program kept writing the file of what is kept"),
     (STATE_PART, "--part that names no part kept"),
+    (STATE_OTHER, "the file under the name a timeline would use is another timeline's"),
+    (STATE_NOLOCK, "a warning: the folder gives no file locks, so two programs saving at once could lose a change"),
     (MEMORY, "a timeline that does not fit in the memory that is free"),
     (WINDOW, "neither OpenGL nor the CPU could open the window"),
 ];

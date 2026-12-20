@@ -298,10 +298,14 @@ pub struct Viewer {
     story: Story,
     /// the one file everything kept goes to (views, style, merged hosts,
     /// subnets, story, notes): a case the analyst named, or else the first
-    /// timeline's own file (`<name>.agentc00pr` under the `masstin` key when
-    /// agentc00pr's file is there, `<name>.masstin` otherwise), which is
-    /// made only when there is something to keep
+    /// timeline's own place (`<name>.masstin` next to it, or, for a timeline
+    /// inside a case of agentc00pr, the `case.agentc00pr` of that case),
+    /// which is written only when there is something to keep
     case: Option<std::path::PathBuf>,
+    /// Some: `case` is the `case.agentc00pr` of an agentc00pr case, and this
+    /// is the key of the first timeline in it (its path from the case
+    /// folder); masstin's object under it is the one written
+    case_slot: Option<String>,
     /// `case` is a case the analyst named (`Save as a case…`, `--case`, a
     /// `.masstin` opened), not the timeline's own file
     case_named: bool,
@@ -1168,12 +1172,12 @@ impl Viewer {
         // under the temp folder, so the style chosen on the welcome is kept
         let named = opts.case.clone().map(std::path::PathBuf::from).and_then(|p| CaseFile::load(&p).ok().map(|c| (p, c)));
         let case_named = named.is_some();
-        let (case_path, case_file, case_frozen, case_said) = match named {
-            Some((p, c)) => (p, c, None, Vec::new()),
+        let (case_path, case_slot, case_file, case_frozen, case_said) = match named {
+            Some((p, c)) => (p, None, c, None, Vec::new()),
             None => {
                 let of = if opts.files.is_empty() { vec![ingest::scratch_csv()] } else { opts.files.clone() };
                 let own = case::of_timeline(&of).expect("a timeline is named");
-                (own.path, own.case, own.frozen, own.said)
+                (own.home.file, own.home.slot, own.case, own.frozen, own.said)
             }
         };
         if case_named {
@@ -1247,6 +1251,7 @@ impl Viewer {
             restore_places: None,
             story,
             case: Some(case_path),
+            case_slot,
             case_named,
             case_frozen,
             kept: Default::default(),
@@ -2610,8 +2615,12 @@ impl Viewer {
     }
 
     /// Write what the window keeps (views, style, merged hosts, subnets,
-    /// story, notes) into its one file. A failure is said once in the status
-    /// line and on the console; what is kept stays in memory.
+    /// story, notes) into its one file. The window does not wait on the
+    /// disk: the change goes to the thread that writes that file, which puts
+    /// the changes of a moment into one writing (`timeline_file::later`). A
+    /// failure is said once in the status line and on the console (here, or
+    /// by `say_of_the_writer` when the writing itself fails); what is kept
+    /// stays in memory and goes with the next writing.
     fn persist(&self) {
         let Some(p) = &self.case else { return };
         match self.write_case(p) {
@@ -2680,17 +2689,35 @@ impl Viewer {
         if self.kept.borrow().as_deref() == Some(now.as_str()) {
             return Ok(());
         }
-        c.save(path)?;
+        // (a case the analyst named is theirs whole: it names no one timeline)
+        let home = crate::timeline_file::Home { file: path.to_path_buf(), slot: self.case_slot.clone() };
+        let of = if self.case_named { None } else { Some(self.files.first().cloned().unwrap_or_else(ingest::scratch_csv)) };
+        c.save_later(&home, of.as_deref())?;
         *self.kept.borrow_mut() = Some(now);
         Ok(())
     }
 
-    /// Where recordings and films go: next to the case file when there is
-    /// one, next to the first timeline otherwise.
+    /// What the thread that writes the file could not do since this was
+    /// last asked (a folder that cannot be written, a file held by another
+    /// program, a share that gives no locks): said once, on the console and
+    /// in the status line.
+    fn say_of_the_writer(&mut self) {
+        let Some(file) = self.case.clone() else { return };
+        for text in crate::timeline_file::problems_at(&crate::timeline_file::Home { file, slot: self.case_slot.clone() }) {
+            if *self.save_failed_with.borrow() != text {
+                eprintln!("masstin: {}", text);
+                self.status = text.clone();
+                *self.save_failed_with.borrow_mut() = text;
+            }
+        }
+    }
+
+    /// Where recordings and films go: next to the case file the analyst
+    /// named when there is one, next to the first timeline otherwise.
     pub(super) fn out_dir(&self) -> Option<std::path::PathBuf> {
         match &self.case {
-            Some(c) => c.parent().map(|d| d.to_path_buf()),
-            None => self.files.first().and_then(|f| std::path::Path::new(f).parent()).map(|d| d.to_path_buf()),
+            Some(c) if self.case_slot.is_none() => c.parent().map(|d| d.to_path_buf()),
+            _ => self.files.first().and_then(|f| std::path::Path::new(f).parent()).map(|d| d.to_path_buf()),
         }
     }
 
@@ -6756,6 +6783,7 @@ impl Viewer {
         if let Some(e) = said {
             self.status = e;
         }
+        self.say_of_the_writer();
         self.inside_ms = self.inside_ms * 0.8 + __ui_start.elapsed().as_secs_f32() * 1000.0 * 0.2;
         self.ui_end = Some(std::time::Instant::now());
     }
@@ -7012,6 +7040,13 @@ impl Drop for Viewer {
         if let Some(j) = self.job.as_mut() {
             if j.done.is_none() {
                 j.cancel();
+            }
+        }
+        // what waits to be written goes into its file before the window is gone
+        crate::timeline_file::flush();
+        if let Some(file) = self.case.clone() {
+            for text in crate::timeline_file::problems_at(&crate::timeline_file::Home { file, slot: self.case_slot.clone() }) {
+                eprintln!("masstin: {}", text);
             }
         }
     }

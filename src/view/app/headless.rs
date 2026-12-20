@@ -309,6 +309,13 @@ mod family_tests {
         rig.v.persist();
         rig.v.save_story();
         rig.v.save_notes().unwrap();
+        written();
+    }
+
+    /// What the window handed to the thread that writes its file is in the
+    /// file (the window itself does not wait for it; closing it does).
+    fn written() {
+        crate::timeline_file::flush();
     }
 
     #[test]
@@ -322,6 +329,7 @@ mod family_tests {
         // something to keep: a note on the case, a saved view, a title for the story
         rig.v.notes.add(NoteTarget::Free, "start here");
         rig.v.save_notes().unwrap();
+        written();
         assert_eq!(listed(&dir), ["WS01.masstin", "WS01.masstin.csv"], "one file, and not WS01.masstin.masstin");
         rig.v.saved.push(crate::view::views::SavedView { name: "mine".into(), filter: rig.v.draft.clone(), style: rig.v.style_to_save(), places: Vec::new() });
         rig.v.persist();
@@ -338,30 +346,80 @@ mod family_tests {
         assert_eq!(listed(&dir).len(), 2, "opening it again wrote nothing new: {:?}", listed(&dir));
     }
 
+    /// A case of agentc00pr under the scratch folder, with the folder a tool
+    /// writes the timelines of a host in.
+    fn a_case(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let case = scratch(name);
+        std::fs::write(case.join("case.json"), "{\"name\": \"one\"}").unwrap();
+        let host = case.join("processed").join("WS01").join("masstin");
+        std::fs::create_dir_all(&host).unwrap();
+        (case, host)
+    }
+
     #[test]
-    fn with_the_file_of_agentc00pr_the_session_writes_under_its_key_and_makes_no_file() {
-        let dir = scratch("one-file-agent");
-        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
-        let agent = dir.join("WS01.agentc00pr");
-        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/one"}, "caarea": {"views": 3}}"#).unwrap();
-        let before = std::fs::read_to_string(&agent).unwrap();
-        let mut rig = Rig::open_file("one-file-agent", &csv);
+    fn inside_a_case_a_session_leaves_next_to_the_timeline_exactly_the_csv() {
+        let (case, host) = a_case("one-file-in-case");
+        let csv = write_csv(&host, "WS01.csv", &eight(), "\n");
+        let file = case.join("case.agentc00pr");
+        let slot = "processed/WS01/masstin/WS01.csv";
+        // what agentc00pr and another tool keep in the file of the case
+        std::fs::write(&file, r#"{"agentc00pr_file": 2, "rev": 3, "agentc00pr": {"opened": 1}, "timelines": {"processed/WS01/masstin/WS01.csv": {"caarea": {"views": 3}}, "processed/SRV01/caarea/SRV01.csv": {"caarea": {"k": 1}}}}"#).unwrap();
+        let before = std::fs::read_to_string(&file).unwrap();
+        let mut rig = Rig::open_file("one-file-in-case", &csv);
+        assert_eq!((rig.v.case.clone(), rig.v.case_slot.as_deref()), (Some(file.clone()), Some(slot)));
         a_session(&mut rig);
-        assert_eq!(listed(&dir), ["WS01.agentc00pr", "WS01.csv"]);
-        assert_eq!(std::fs::read_to_string(&agent).unwrap(), before, "nothing to keep yet: agentc00pr's file is as it was");
+        assert!(std::fs::read_to_string(&csv).unwrap().contains(",confirmed,"), "the mark is a cell of the CSV");
+        assert_eq!(listed(&host), ["WS01.csv"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "nothing to keep yet: the file of the case is as it was, to the byte");
+        // something to keep: a note, a saved view, a title for the story, a merged host
         rig.v.notes.add(NoteTarget::Host("SRV01".into()), "pivot box");
         rig.v.save_notes().unwrap();
+        rig.v.saved.push(crate::view::views::SavedView { name: "mine".into(), filter: rig.v.draft.clone(), style: rig.v.style_to_save(), places: Vec::new() });
+        rig.v.persist();
         rig.v.story.title = "the intrusion".into();
         rig.v.save_story();
+        rig.frames(2);
+        assert!(!rig.v.status.contains("E-VIEW-STATE"), "{}", rig.v.status);
+        // films and recordings still go next to the timeline when asked for, not into the case folder
+        assert_eq!(rig.v.out_dir().as_deref(), Some(host.as_path()));
         drop(rig);
-        assert_eq!(listed(&dir), ["WS01.agentc00pr", "WS01.csv"], "no .masstin next to it");
-        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&agent).unwrap()).unwrap();
-        assert_eq!(whole["caarea"]["views"], 3);
-        assert_eq!(whole["agentc00pr"]["case"], "/cases/one");
-        assert_eq!(whole["masstin"]["notes"][0]["text"], "pivot box");
-        assert_eq!(whole["masstin"]["story"]["title"], "the intrusion");
-        let rig = Rig::open_file("one-file-agent", &csv);
-        assert_eq!((rig.v.notes.notes.len(), rig.v.story.title.as_str()), (1, "the intrusion"));
+        assert_eq!(listed(&host), ["WS01.csv"], "next to the timeline: the timeline, and nothing else");
+        assert_eq!(listed(&case), ["case.agentc00pr", "case.json", "processed"], "one file for the case, no lock file, no temporary file");
+        assert_eq!(std::fs::read_to_string(case.join("case.json")).unwrap(), "{\"name\": \"one\"}", "case.json is not masstin's to write");
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(whole["agentc00pr"]["opened"], 1);
+        assert_eq!(whole["timelines"][slot]["caarea"]["views"], 3);
+        assert_eq!(whole["timelines"]["processed/SRV01/caarea/SRV01.csv"]["caarea"]["k"], 1);
+        let mine = &whole["timelines"][slot]["masstin"];
+        assert_eq!(mine["notes"][0]["text"], "pivot box");
+        assert_eq!(mine["story"]["title"], "the intrusion");
+        assert_eq!(mine["views"]["views"][0]["name"], "mine");
+        assert_eq!(mine["timeline"], "WS01.csv");
+        let writings = whole["rev"].as_u64().unwrap() - 3;
+        assert!((1..=4).contains(&writings), "the changes of the session went in a few writings: {writings}");
+        // opened again: everything is there, and opening writes nothing
+        let rig = Rig::open_file("one-file-in-case", &csv);
+        assert_eq!((rig.v.notes.notes.len(), rig.v.saved.len(), rig.v.story.title.as_str()), (1, 1, "the intrusion"));
+        drop(rig);
+        let again: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(again["rev"], whole["rev"], "opening and closing changed nothing, so nothing was written");
+        assert_eq!(listed(&host), ["WS01.csv"]);
+    }
+
+    #[test]
+    fn inside_a_case_the_window_takes_in_what_older_versions_left_next_to_the_timeline() {
+        let (case, host) = a_case("one-file-in-case-olds");
+        let csv = write_csv(&host, "WS01.masstin.csv", &eight(), "\n");
+        let c = csv.to_string_lossy().to_string();
+        // a per-timeline file of agentc00pr's with masstin's key, the doubled name, and a side file
+        std::fs::write(host.join("WS01.masstin.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}}"#).unwrap();
+        std::fs::write(crate::view::present::Story::path_for(&c), serde_json::to_string(&Story { title: "old story".into(), ..Default::default() }).unwrap()).unwrap();
+        let rig = Rig::open_file("one-file-in-case-olds", &csv);
+        assert!(!rig.v.status.contains("E-VIEW-STATE"), "{}", rig.v.status);
+        assert_eq!(listed(&host), ["WS01.masstin.csv"]);
+        assert_eq!((rig.v.notes.notes[0].text.as_str(), rig.v.story.title.as_str()), ("from before", "old story"));
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(case.join("case.agentc00pr")).unwrap()).unwrap();
+        assert_eq!(whole["timelines"]["processed/WS01/masstin/WS01.masstin.csv"]["masstin"]["story"]["title"], "old story");
     }
 
     #[test]
@@ -372,8 +430,12 @@ mod family_tests {
         std::fs::write(crate::view::notes::Notes::path_for(&c), r#"{"notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}"#).unwrap();
         std::fs::write(crate::view::present::Story::path_for(&c), serde_json::to_string(&Story { title: "old story".into(), ..Default::default() }).unwrap()).unwrap();
         std::fs::write(ViewsFile::path_for(&c), r#"{"views": [], "subnets": [["10.0.0.0/24", "servers"]]}"#).unwrap();
+        // (and a per-timeline file of agentc00pr's a version before this one left: outside a
+        // case its masstin key goes into the own file, and the file goes when nothing is left)
+        std::fs::write(dir.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "hunt": {"alpha": 0.05}}}"#).unwrap();
         let rig = Rig::open_file("one-file-sides", &csv);
         assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
+        assert_eq!(crate::timeline_file::get(&c, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));
         assert_eq!((rig.v.notes.notes[0].text.as_str(), rig.v.story.title.as_str(), rig.v.subnet_defs.len()), ("from before", "old story", 1));
     }
 
@@ -406,18 +468,23 @@ mod family_tests {
         let mut rig = Rig::open_file("one-file-readonly", &csv);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         rig.v.notes.add(NoteTarget::Free, "kept in memory");
-        let r = rig.v.save_notes();
+        // the window does not wait on the disk: the save is handed to the writer, and what
+        // the writer could not do is said in the status line at the next frame
+        rig.v.save_notes().unwrap();
         rig.v.persist();
+        written();
         rig.frames(2);
         let after = listed(&dir);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if let Err(e) = r {
-            assert!(e.to_string().starts_with("[E-VIEW-STATE-WRITE] "), "{e}");
+        // (a root user writes anywhere: nothing to check then)
+        if after == ["WS01.csv"] {
             assert!(rig.v.status.starts_with("[E-VIEW-STATE-WRITE] "), "said once in the status line: {}", rig.v.status);
-            assert_eq!(after, ["WS01.csv"]);
-            // the folder can be written again: the next save makes the file
-            rig.v.save_notes().unwrap();
+            assert_eq!(rig.v.notes.notes.len(), 1, "what is kept stays in memory");
+            // the folder can be written again: what waited goes in when the window closes
+            drop(rig);
             assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
+            let own: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("WS01.masstin")).unwrap()).unwrap();
+            assert_eq!(own["notes"][0]["text"], "kept in memory");
         }
     }
 
@@ -439,6 +506,7 @@ mod family_tests {
         rig.v.mark_kept();
         rig.v.story.title = "only in the case".into();
         rig.v.save_story();
+        written();
         assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin", "cases"]);
         let own: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("WS01.masstin")).unwrap()).unwrap();
         assert_eq!(own["hunt"]["alpha"].as_f64(), Some(0.05));

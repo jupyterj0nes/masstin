@@ -263,7 +263,8 @@ pub fn run(mut opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         // no case named: what is kept goes to the timeline's own file, which
         // is made by the first thing worth keeping (the window reads it again
         // and says what went wrong with it, if anything did)
-        crate::banner::print_info(&format!("Kept in: {} (the views, the style, the story and the notes of this timeline{})", own.path.display(), if own.path.is_file() { "" } else { "; made when there is something to keep" }));
+        let why = if own.home.in_case() { "the timeline is inside an agentc00pr case: one file for the whole case, nothing next to the timeline" } else if own.home.file.is_file() { "next to the timeline" } else { "next to the timeline; made when there is something to keep" };
+        crate::banner::print_info(&format!("Kept in: {} (the views, the style, the story and the notes of this timeline; {})", own.home.file.display(), why));
         case_merges = Some(own.case.views.merges);
     }
     let store = if opts.files.is_empty() {

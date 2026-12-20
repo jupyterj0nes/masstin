@@ -51,6 +51,7 @@ impl Viewer {
                     v.story = c.story.clone();
                     v.notes = Notes { path: path.clone(), notes: c.notes.clone() };
                     v.case = Some(path.clone());
+                    v.case_slot = None;
                     v.case_named = true;
                     v.case_frozen = None;
                     v.remembered.clear();
@@ -87,6 +88,7 @@ impl Viewer {
             Ok(()) => {
                 self.notes.path = p.clone();
                 self.case = Some(p.clone());
+                self.case_slot = None;
                 self.case_named = true;
                 self.case_frozen = None;
                 self.mark_kept();

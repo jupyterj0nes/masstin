@@ -98,7 +98,7 @@ impl Viewer {
                     self.pick_case();
                 }
                 let save_case = ui.add_enabled_ui(!self.files.is_empty(), |ui| icon_button(ui, ic::FLOPPY_DISK, if self.case_named { "Save case as…" } else { "Save as a case…" })).inner;
-                if save_case.on_hover_text("Keep this case in one file, wherever you choose: from then on nothing is written next to the timelines. Without it, what you keep goes to the one file of the timeline next to it (<name>.masstin, or <name>.agentc00pr when agentc00pr made one)").clicked() {
+                if save_case.on_hover_text("Keep this case in one file, wherever you choose: from then on nothing is written next to the timelines. Without it, what you keep goes to the timeline's one place: <name>.masstin next to it, or, for a timeline inside an agentc00pr case, the case.agentc00pr of that case (nothing next to the timeline)").clicked() {
                     ui.close();
                     self.save_case_as();
                 }

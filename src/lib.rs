@@ -22,6 +22,7 @@ mod merge_memgraph_nodes;
 pub use crate::merge_memgraph_nodes::*;
 mod merge;
 pub mod ingest_record;
+pub mod casefile;
 pub mod timeline_file;
 mod parse_hostcfg;
 pub use crate::merge::*;
@@ -373,7 +374,9 @@ pub struct Cli {
     /// names it). Whatever the answer, masstin says that the timeline was
     /// hunted before and with what: the day it started from, alpha
     /// and the date of that hunt from its record
-    /// (kept in `<name>.masstin`, written by every hunt next to the timeline),
+    /// (kept in the timeline's masstin file, written by every hunt:
+    /// `<name>.masstin` next to the timeline, or the `case.agentc00pr` of
+    /// the agentc00pr case it is inside of; `-a state` says which),
     /// or, without a record, the days between which it started, read off
     /// the `baseline` rows. A timeline never hunted is written in place.
     #[arg(long, value_name = "overwrite|keep|new")]
@@ -533,6 +536,12 @@ pub struct Cli {
     #[arg(long, value_name = "NAME")]
     part: Option<String>,
 
+    /// For `state`, for the tests of the file routine with several
+    /// processes: TOOL:KEY:TIMES adds one to the number KEY of TOOL's
+    /// object of the timeline, TIMES times, each a writing of its own.
+    #[arg(long, hide = true, value_name = "TOOL:KEY:TIMES")]
+    state_add: Option<String>,
+
     /// Threads for parsing: decoding the EVTX chunks, turning the records
     /// into rows, sorting and writing the timeline. Left out, the machine
     /// decides: all its cores but one (a single thread on a machine of one
@@ -658,7 +667,7 @@ enum ActionType {
     HostMap,
     /// Write a verdict and notes on rows of a timeline (-f), from a console: what the window's Mark does, without the window. `--rows LINE,LINE` names the rows by their line in the file (the header is line 1, the first row 2; `N:LINE` with several -f), `--verdict suspicious|confirmed|benign|none` and `--notes TEXT` say what to write; one of the two is enough, and the one left out is kept as each row has it. The timeline is written again whole into a file next to it and put in its place only when that worked, so a failure leaves it as it was. Nothing is written when a row is not in the file (E-VIEW-ROW-GONE), when the verdict is not one of the four (E-VIEW-MARK-VERDICT) or when the file is not a masstin timeline (E-VIEW-NOT-TIMELINE). The codes are in docs/viewer.md.
     Mark,
-    /// Say where masstin keeps what it remembers of a timeline (-f) and what is in it; nothing is written to it. For a timeline `DIR/NAME.csv` that is one file: `DIR/NAME.agentc00pr` under its `masstin` key when agentc00pr (the case workbench) made that file, `DIR/NAME.masstin` otherwise (`WS01.masstin.csv` -> `WS01.masstin`). It holds the parsers' record (`ingests`), the hunt's (`hunt`), the host map's facts (`hosts`) and what the window keeps (`views`, `story`, `notes`); the verdicts and notes of rows are not there, they are cells of the CSV. `masstin -a state -f timeline.csv` prints the file and one line a key; `--part NAME` writes that part as JSON to `-o FILE` (to the console without `-o`), `--part all` the whole. A file that is there and does not read is said with `E-VIEW-STATE-CORRUPT` and never written over. The codes are in docs/viewer.md.
+    /// Say where masstin keeps what it remembers of a timeline (-f), why there, and what is in it; nothing is written to it. It is one file, in one of two places. (1) The timeline is inside a case of agentc00pr, the case workbench (a folder above the timeline holds a `case.json`; the nearest one is the case): the one file of the case, `<case folder>/case.agentc00pr`, under `timelines["<path of the CSV from the case folder, with />"].masstin`, and nothing is written next to the timeline. Example: `/cases/one/processed/WS01/masstin/WS01.csv` is kept in `/cases/one/case.agentc00pr` under `timelines["processed/WS01/masstin/WS01.csv"].masstin`. (2) The timeline is in no case: `DIR/BASE.masstin` next to `DIR/NAME.csv`, BASE being NAME without a `.masstin` at its end (`WS01.masstin.csv` -> `WS01.masstin`), made only when there is something to keep. The object is the same in both: the name of its timeline (`timeline`), the parsers' record (`ingests`), the hunt's (`hunt`), the host map's facts (`hosts`) and what the window keeps (`views`, `story`, `notes`); the verdicts and notes of rows are not there, they are cells of the CSV. `masstin -a state -f timeline.csv` prints the place, the reason, one line a key and the size in bytes; a file an older version left next to the timeline (`NAME.agentc00pr`, `NAME.masstin.masstin`, a `.masstin` next to a timeline of a case) is named as `Read from:` and moves to the one place the next time masstin writes. `--part NAME` writes that part as JSON to `-o FILE` (to the console without `-o`), `--part all` the whole. The file of a case is written under a lock on the file itself, so several windows and tools writing it at once lose nothing; a folder that gives no locks (a network share) is said once with `E-VIEW-STATE-NOLOCK`. A file that is there and does not read is said with `E-VIEW-STATE-CORRUPT` and never written over. The codes are in docs/viewer.md.
     State,
     /// Open the graph viewer (a window) on timeline CSVs (-f): the lateral-movement graph with its hunt states, filters, neighbourhoods, a replay in time order and the analyst's marks, written back into the CSV. Without -f it opens on a welcome, to open a timeline or ingest evidence (drop it on the window). --focus HOST opens on a host's neighbourhood; --start-time / --end-time bound the window.
     View,
@@ -977,6 +986,27 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
             }
         }
         ActionType::State => {
+            if let Some(add) = config.state_add.as_deref() {
+                // (hidden: the tests of the file routine, several processes at once)
+                let parts: Vec<&str> = add.splitn(3, ':').collect();
+                let (tool, key, times) = match parts.as_slice() {
+                    [tool, key, times] => (*tool, *key, times.parse::<u64>().map_err(|_| format!("--state-add '{}': TIMES is not a number", add))?),
+                    _ => return Err(Box::from(format!("--state-add '{}' is not TOOL:KEY:TIMES", add))),
+                };
+                let Some(f) = config.file.first() else { return Err(Box::from("--state-add: name a timeline with -f")) };
+                let mut busy = 0u64;
+                for _ in 0..times {
+                    // a file held for five seconds is said and tried again: the count is of writings made
+                    while let Err(e) = crate::timeline_file::add_one(f, tool, key) {
+                        if !e.to_string().contains(crate::timeline_file::E_BUSY) {
+                            return Err(Box::from(e.to_string()));
+                        }
+                        busy += 1;
+                    }
+                }
+                println!("{} writings made ({} waits of more than {} s)", times, busy, crate::casefile::WAIT.as_secs());
+                return Ok(());
+            }
             for (k, f) in config.file.iter().enumerate() {
                 if !std::path::Path::new(f).is_file() {
                     return Err(Box::from(format!("[E-VIEW-OPEN] state: {} is not there: name a timeline CSV with -f", f)));

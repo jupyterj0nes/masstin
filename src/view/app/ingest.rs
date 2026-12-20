@@ -451,8 +451,9 @@ impl Viewer {
                     let mut said = Vec::new();
                     if let Some(own) = own_case {
                         v.story = own.case.story;
-                        v.notes = Notes { path: own.path.clone(), notes: own.case.notes };
-                        v.case = Some(own.path);
+                        v.notes = Notes { path: own.home.file.clone(), notes: own.case.notes };
+                        v.case = Some(own.home.file);
+                        v.case_slot = own.home.slot;
                         v.case_named = false;
                         v.case_frozen = own.frozen;
                         said = own.said;
