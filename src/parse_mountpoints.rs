@@ -95,6 +95,9 @@ pub(crate) fn share_of(key_name: &str) -> Option<(String, String)> {
     Some((unc_path, server))
 }
 
+/// What the `detail` of a row read from a repaired hive ends with.
+const REPAIRED_NOTE: &str = " (hive damaged: read from a copy repaired in memory)";
+
 fn event(timestamp: String, server: &str, unc_path: &str, username: &str, src_hostname: &str, file: &str, deleted: bool) -> LogData {
     LogData {
         time_created: timestamp,
@@ -253,7 +256,13 @@ fn parse_single_ntuser(path: &Path, username: &str, src_hostname: &str) -> Resul
             return Ok(events);
         }
     };
-    let (repaired_events, _) = collect_shares(&mut rh, username, src_hostname, &label);
+    let (mut repaired_events, _) = collect_shares(&mut rh, username, src_hostname, &label);
+    // A row read from the repaired copy says so: a key put back by the parent it names, or
+    // written in place of one that does not read, was not in the evidence that way.
+    for e in &mut repaired_events {
+        e.detail.push_str(REPAIRED_NOTE);
+    }
+    crate::banner::print_warning(&format!("MountPoints2: {label} is damaged and was read from a copy repaired in memory ({done}); its rows say so"));
     // The repaired read supersedes the blocked one (which got at most the free
     // cells before stopping); keep whichever found more.
     Ok(if repaired_events.len() >= events.len() { repaired_events } else { events })
@@ -306,6 +315,42 @@ mod tests {
     fn a_share_mounted_by_address_is_a_connection_to_it_not_from_it() {
         let e = event("2026-11-16T08:59:03Z".into(), "10.10.0.37", r"\10.10.0.37\SYSVOL", "ryan.devlead", "DEV-SRV01", "ryan.devlead_NTUSER.DAT", false);
         assert_eq!((e.computer.as_str(), e.workstation_name.as_str(), e.ip_address.as_str()), ("10.10.0.37", "DEV-SRV01", ""));
+    }
+
+    /// A hive with a key that does not read: the shares that read come out of the copy
+    /// repaired in memory, their rows say so, and the file is as it was. A profile whose
+    /// name holds `.log` is read like any other.
+    #[test]
+    fn a_damaged_hive_gives_its_readable_shares_and_the_rows_say_it_was_repaired() {
+        const MP2: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2";
+        let mut b = dirtyhive::testing::HiveBuilder::ntuser("john.logan");
+        b.sz(&format!("{MP2}\\##FS01#Projects"), "_LabelFromReg", "p");
+        b.sz(&format!("{MP2}\\##FS02#Data"), "_LabelFromReg", "d");
+        let whole = b.build();
+        let dir = std::env::temp_dir().join(format!("masstin_mp2_repair_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("john.logan_NTUSER.DAT");
+        std::fs::write(&file, &whole).unwrap();
+        let sound = parse_mountpoints(&dir, "WS01");
+        let mut servers: Vec<&str> = sound.iter().map(|e| e.computer.as_str()).collect();
+        servers.sort();
+        assert_eq!(servers, ["FS01", "FS02"]);
+        assert!(sound.iter().all(|e| e.target_user_name == "john.logan" && !e.detail.contains("repaired")), "{:?}", sound.iter().map(|e| &e.detail).collect::<Vec<_>>());
+        // the key of the second share loses its signature
+        let name = b"##FS02#Data";
+        let at = whole.windows(name.len()).position(|w| w == name).unwrap() - 80;
+        let mut damaged = whole.clone();
+        assert_eq!(&damaged[at + 4..at + 6], b"nk");
+        damaged[at + 4..at + 6].copy_from_slice(b"xx");
+        std::fs::write(&file, &damaged).unwrap();
+        let rows = parse_mountpoints(&dir, "WS01");
+        assert!(rows.iter().any(|e| e.computer == "FS01"), "{:?}", rows.iter().map(|e| &e.detail).collect::<Vec<_>>());
+        for e in rows.iter().filter(|e| e.computer == "FS01") {
+            assert!(e.detail.starts_with("MountPoints2: \\\\FS01\\Projects") && e.detail.ends_with(REPAIRED_NOTE), "{}", e.detail);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), damaged, "the evidence is not written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub struct Repaired {
     pub found: usize,
     /// Keys written in place of a parent that could not be read.
     pub stand_ins: usize,
+    /// Whether the work allowed for one hive ran out: what was not tried by then is left out.
+    pub cut_short: bool,
 }
 
 impl Repaired {
@@ -101,6 +103,9 @@ impl std::fmt::Display for Repaired {
         write!(f, "{} keys, {} values and {} lists left out; {} keys read", self.keys, self.values, self.lists, self.kept)?;
         if self.found > 0 {
             write!(f, ", {} of them put back by the parent they name; {} written in place of a key that could not be read", self.found, self.stand_ins)?;
+        }
+        if self.cut_short {
+            write!(f, "; the work allowed for one hive ran out, the rest was not tried")?;
         }
         Ok(())
     }
@@ -175,6 +180,12 @@ struct Walk {
     mended: HashMap<u32, u32>,
     /// The keys taken out of a list because the reader does not read them.
     dropped: Vec<u32>,
+    /// The lists of subkeys gone through: one reached again is not gone through twice.
+    lists_done: HashSet<u32>,
+    /// How many more times the reader may be asked. Every key is asked once, and a key that
+    /// does not read once per value: a hive written to make that a product (many keys that
+    /// share one long list of values) would otherwise keep a run busy for days.
+    probes_left: u64,
 }
 
 impl Walk {
@@ -231,6 +242,11 @@ impl Walk {
         if !self.cell_holds(off, NK_NAME + self.u16(p + NK_NAME_LEN) as usize) {
             return false;
         }
+        if self.probes_left == 0 {
+            self.done.cut_short = true;
+            return false;
+        }
+        self.probes_left -= 1;
         let reader = &mut self.reader;
         matches!(catch_unwind(AssertUnwindSafe(|| reader.read_structure::<KeyNodeWithMagic>(Offset(off)).is_ok())), Ok(true))
     }
@@ -325,6 +341,12 @@ impl Walk {
         if root {
             return None;
         }
+        // A list two keys name, or one a list of lists holds twice: the second time every
+        // key of it has been seen, and writing it down as empty would take them from the
+        // first key too. The second way in is the one cut.
+        if !self.lists_done.insert(list) {
+            return None;
+        }
         let mut keep = Vec::new();
         let mut kids = Vec::new();
         for (i, off) in items.iter().enumerate() {
@@ -382,8 +404,9 @@ impl Walk {
     fn attach(&mut self, key: u32, kids: &[u32]) -> bool {
         let Some(nk) = self.at(key, NK_NAME) else { return false };
         let mut all = self.children(key);
+        let mut have: HashSet<u32> = all.iter().copied().collect();
         for k in kids {
-            if !all.contains(k) {
+            if have.insert(*k) {
                 all.push(*k);
             }
         }
@@ -493,6 +516,9 @@ impl Walk {
     /// Puts back the keys the walk did not reach, by the parent each names.
     fn adopt(&mut self, kept: &mut HashSet<u32>, seen: &mut HashSet<u32>) {
         for _ in 0..ROUNDS {
+            if self.probes_left == 0 {
+                break;
+            }
             let before = kept.len();
             // a key that was taken out and still shows its name and the parent
             // that listed it: one is written in its place, with its values that read
@@ -586,10 +612,24 @@ impl Walk {
 /// cannot read. `None` when the hive has no root that reads: there is nothing
 /// to keep.
 pub fn repair(bytes: Vec<u8>) -> Option<(Vec<u8>, Repaired)> {
+    // (put back when this returns and when it unwinds: a flag left set would silence
+    // every later panic of the run)
+    struct Quiet;
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            PROBING.with(|p| p.set(false));
+        }
+    }
     PROBING.with(|p| p.set(true));
-    let out = repair_inner(bytes);
-    PROBING.with(|p| p.set(false));
-    out
+    let _quiet = Quiet;
+    repair_inner(bytes)
+}
+
+/// How many times the reader may be asked about a hive of this many bytes: every key it can
+/// hold once (a key is 80 bytes or more) and two million more for the values and the keys
+/// the walk did not reach.
+fn probes_for(len: usize) -> u64 {
+    2_000_000 + (len / 64) as u64
 }
 
 fn repair_inner(bytes: Vec<u8>) -> Option<(Vec<u8>, Repaired)> {
@@ -619,7 +659,7 @@ fn repair_inner(bytes: Vec<u8>) -> Option<(Vec<u8>, Repaired)> {
     let end = Rc::new(std::cell::Cell::new(top));
     let shared = Shared { buf: buf.clone(), pos: 0, end: end.clone() };
     let reader = catch_unwind(AssertUnwindSafe(|| Hive::new(shared, HiveParseMode::Normal(Offset(root))))).ok()?.ok()?.treat_hive_as_clean();
-    let mut w = Walk { buf, reader, done: Repaired::default(), scratch, hive_end: whole, added: false, top, end, mended: HashMap::new(), dropped: Vec::new() };
+    let mut w = Walk { buf, reader, done: Repaired::default(), scratch, hive_end: whole, added: false, top, end, mended: HashMap::new(), dropped: Vec::new(), lists_done: HashSet::new(), probes_left: probes_for(whole) };
     if !w.reads(root) && !w.keep_readable_values(root) {
         return None;
     }
@@ -659,4 +699,89 @@ fn repair_inner(bytes: Vec<u8>) -> Option<(Vec<u8>, Repaired)> {
     };
     bytes[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
     Some((bytes, done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dirtyhive::testing::HiveBuilder;
+    use dirtyhive::{Hive as Opened, LogPolicy, OpenOptions};
+
+    const MP2: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2";
+
+    fn hive() -> Vec<u8> {
+        let mut b = HiveBuilder::ntuser("alice");
+        b.sz(&format!("{MP2}\\##srv01#share"), "_LabelFromReg", "share");
+        b.sz(&format!("{MP2}\\##srv02#data"), "_LabelFromReg", "data");
+        b.sz("Other\\Branch", "v", "x");
+        b.build()
+    }
+
+    /// Where the cell of the key of this name starts, counted from the first bin.
+    fn key_named(bytes: &[u8], name: &str) -> u32 {
+        let n = name.as_bytes();
+        let mut found = Vec::new();
+        let mut p = BASE + 32;
+        while p + NK_NAME + n.len() <= bytes.len() {
+            if &bytes[p + 4..p + 6] == b"nk" && u16::from_le_bytes([bytes[p + NK_NAME_LEN], bytes[p + NK_NAME_LEN + 1]]) as usize == n.len() && &bytes[p + NK_NAME..p + NK_NAME + n.len()] == n {
+                found.push((p - BASE) as u32);
+            }
+            p += 8;
+        }
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        found[0]
+    }
+
+    fn names_under(bytes: Vec<u8>, path: &str) -> Vec<String> {
+        let mut h = Opened::from_bytes(bytes, "NTUSER.DAT", &OpenOptions::new().logs(LogPolicy::None)).unwrap();
+        let Some(key) = h.key(path).unwrap() else { return Vec::new() };
+        let mut names: Vec<String> = h.subkeys(&key).unwrap().into_iter().map(|k| k.name).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_hive_with_nothing_wrong_comes_back_as_it_was() {
+        let whole = hive();
+        let (bytes, done) = repair(whole.clone()).unwrap();
+        assert!(!done.anything() && !done.cut_short, "{done}");
+        assert_eq!(bytes, whole);
+        assert!(!probing(), "the flag is put back");
+    }
+
+    #[test]
+    fn a_key_that_does_not_read_is_left_out_and_its_siblings_stay() {
+        let mut bytes = hive();
+        let bad = BASE + key_named(&bytes, "##srv02#data") as usize;
+        bytes[bad + 4..bad + 6].copy_from_slice(b"xx");
+        let (bytes, done) = repair(bytes).unwrap();
+        assert!(done.keys >= 1, "{done}");
+        assert!(names_under(bytes, MP2).contains(&"##srv01#share".to_string()));
+    }
+
+    /// Two keys that name the same list of subkeys: the second is the one left without
+    /// them. The list used to be written down as empty, which took them from the first too.
+    #[test]
+    fn a_list_two_keys_name_keeps_its_keys_under_the_first() {
+        let mut bytes = hive();
+        let mp2 = BASE + key_named(&bytes, "MountPoints2") as usize;
+        let other = BASE + key_named(&bytes, "Other") as usize;
+        let (count, list) = (bytes[mp2 + NK_SUBKEYS..mp2 + NK_SUBKEYS + 4].to_vec(), bytes[mp2 + NK_SUBKEYS_LIST..mp2 + NK_SUBKEYS_LIST + 4].to_vec());
+        bytes[other + NK_SUBKEYS..other + NK_SUBKEYS + 4].copy_from_slice(&count);
+        bytes[other + NK_SUBKEYS_LIST..other + NK_SUBKEYS_LIST + 4].copy_from_slice(&list);
+        let (bytes, done) = repair(bytes).unwrap();
+        assert!(done.lists >= 1, "{done}");
+        let mut all = names_under(bytes.clone(), MP2);
+        all.extend(names_under(bytes, "Other"));
+        all.sort();
+        // (`Branch`, which the second key lost with its list, is put back by the parent it names)
+        assert_eq!(all, ["##srv01#share", "##srv02#data", "Branch"], "each key once");
+    }
+
+    #[test]
+    fn the_work_allowed_grows_with_the_hive_and_ends() {
+        assert!(probes_for(0) >= 2_000_000);
+        // every key a hive can hold is asked about once at least
+        assert!(probes_for(1 << 30) >= (1u64 << 30) / 80);
+    }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MountPoints2, damaged hives: **a row read from a hive repaired in memory says so** (its `detail` ends with `(hive damaged: read from a copy repaired in memory)`) and a warning names the hive, with what was left out and put back. It used to read like a row of a sound hive, and the repair showed only with `--debug`.
+- Hive repair: **the work on one hive is bounded** (a hive written so that many keys share one long list of unreadable values could keep a run busy for days); a list of subkeys that two keys name keeps its keys under the first (it was emptied for both); the flag that silences the reader's panics while probing is put back however the repair ends.
 - `parse-image`: **a damaged NTFS index can no longer hang the extraction.** Since 1.5.3 an unreadable index entry is skipped; an entry whose own header is bad is handed back by the NTFS reader again and again, so skipping it never ended. Each walk of an index now stops after 1024 unreadable entries.
 - MountPoints2: the `NTUSER.DAT` of a profile whose name holds `.LOG` (`john.logan`) was left out.
 - Tests: `space`'s clean-up test removed the working folder of the sorters other tests were using, which made the merge test fail now and then.
