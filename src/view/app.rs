@@ -1023,6 +1023,34 @@ struct FilmJob {
     quit_after: bool,
 }
 
+/// The dog of the logo alone (a 592 x 370 cut of the 1024 x 870 picture,
+/// wide enough for the whole dog: a tighter one cut its muzzle, the top of
+/// its head and its chin), on nothing. The cut is a rectangle and the
+/// picture is not: its lower edge takes the tops of the `t` and the `i` of
+/// the word under the dog (a pink fragment under the dog on the welcome),
+/// its upper part takes ends of the network drawn above it, and the
+/// picture's own black showed as a box on the window's background. Those
+/// three parts are made transparent: the word's band, what is above the
+/// dog's outline, and every pixel by how dark it is.
+fn dog_of_logo(rgba: &image::RgbaImage) -> image::RgbaImage {
+    const X0: u32 = 268;
+    const Y0: u32 = 370;
+    let mut dog = image::imageops::crop_imm(rgba, X0, Y0, 592, 370).to_image();
+    for (x, y, p) in dog.enumerate_pixels_mut() {
+        let (x, y) = ((x + X0) as f32, (y + Y0) as f32);
+        // (in the picture's own coordinates)
+        let word = y >= 733.0 || (y >= 700.0 && x >= 540.0);
+        let network_right = x >= 640.0 && y < 400.0 + (x - 640.0) * 120.0 / 210.0;
+        let network_left = (x < 400.0 && y < 470.0 - (x - 290.0) * 75.0 / 110.0) || (x < 296.0 && y < 490.0);
+        let network_top = y < 386.0;
+        // (the picture's black is not even: a faint haze around the dog goes with it)
+        let light = p[0].max(p[1]).max(p[2]) as f32;
+        let a = if word || network_right || network_left || network_top { 0.0 } else { ((light - 48.0) / 64.0).clamp(0.0, 1.0) };
+        p[3] = (a * p[3] as f32) as u8;
+    }
+    dog
+}
+
 /// The logo (`resources/masstin_logo.png`, embedded): the dog's head cut
 /// out for the menu bar, and the whole picture for About.
 fn load_logos(ctx: &egui::Context) -> (Option<egui::TextureHandle>, Option<egui::TextureHandle>, Option<egui::TextureHandle>) {
@@ -1034,11 +1062,10 @@ fn load_logos(ctx: &egui::Context) -> (Option<egui::TextureHandle>, Option<egui:
         let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], im.as_raw());
         ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
     };
-    let head = image::imageops::crop_imm(&rgba, 290, 380, 560, 350).to_image();
-    let head = image::imageops::resize(&head, 93, 58, image::imageops::FilterType::Lanczos3);
+    let dog = dog_of_logo(&rgba);
+    let head = image::imageops::resize(&dog, 93, 58, image::imageops::FilterType::Lanczos3);
     let full = image::imageops::resize(&rgba, 420, 357, image::imageops::FilterType::Lanczos3);
-    let big = image::imageops::crop_imm(&rgba, 290, 380, 560, 350).to_image();
-    let big = image::imageops::resize(&big, 448, 280, image::imageops::FilterType::Lanczos3);
+    let big = image::imageops::resize(&dog, 448, 280, image::imageops::FilterType::Lanczos3);
     (Some(to_tex("masstin-logo-head", head)), Some(to_tex("masstin-logo", full)), Some(to_tex("masstin-logo-dog", big)))
 }
 
@@ -3772,6 +3799,10 @@ impl Viewer {
         let full = self.style.names_always;
         let crowd_nodes = !full && (lod || self.graph.nodes.len() > 700);
         let (mut drawn_plain, mut names_left_out) = (0usize, false);
+        // the names are painted after every host is: a name under one host is
+        // not covered by the figure of the host next to it (host, place,
+        // radius, opacity, lit, ring)
+        let mut names_due: Vec<(usize, Pos2, f32, f32, bool, Color32)> = Vec::new();
         // pinned hosts carry a pin, unless the whole picture is (a saved arrangement, the hops)
         let show_pins = !self.presenting && self.layout.fixed.iter().any(|&f| !f);
         for i in 0..self.graph.nodes.len() {
@@ -3927,7 +3958,11 @@ impl Viewer {
             }
             nodes_drawn += 1;
             self.drawn_reduced = (drawn_plain, names_left_out);
-            let anonym = self.presenting && self.story.anonymise;
+            names_due.push((i, p, r, alpha, lit, ring));
+        }
+        let anonym = self.presenting && self.story.anonymise;
+        for (i, p, r, alpha, lit, ring) in names_due {
+            let (look, n) = (&self.scene.nodes[i], &self.graph.nodes[i]);
             let shown: Cow<str> = if anonym { Cow::Owned(self.anon.host(n.host, look.is_ip)) } else { Cow::Borrowed(look.name.as_str()) };
             let shown_name: &str = &shown;
             if !(full || z > 0.3 || lit || look.label_pos != LabelPos::Auto) {
@@ -3945,6 +3980,7 @@ impl Viewer {
                 draw::pill(&painter, Pos2::new(p.x, labels::hop_badge_y(p, r, h, look.label_pos)), galley, draw::fade(CAPTION_BG, alpha), Some(draw::fade(ACCENT, 0.5 * alpha)), ACCENT);
             }
         }
+        self.drawn_reduced = (drawn_plain, names_left_out);
 
         if !node_mesh.is_empty() {
             painter.set(node_slot, egui::Shape::mesh(node_mesh));

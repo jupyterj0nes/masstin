@@ -841,6 +841,37 @@ mod family_tests {
         rows
     }
 
+    /// The dog cut out of the logo for the welcome and the menu bar carries
+    /// nothing of what is around it in the picture: no top of the word under
+    /// it, no end of the network above it, no black box behind it.
+    #[test]
+    fn the_dog_of_the_logo_is_cut_clean() {
+        let rgba = image::load_from_memory(include_bytes!("../../../resources/masstin_logo.png")).unwrap().to_rgba8();
+        assert_eq!((rgba.width(), rgba.height()), (1024, 870), "the cut is made in this picture's coordinates");
+        let dog = super::super::dog_of_logo(&rgba);
+        assert_eq!((dog.width(), dog.height()), (592, 370));
+        if let Some(dir) = std::env::var_os("MASSTIN_VIEW_TEST_SHOTS") {
+            // on the window's background, twice the size, to be looked at
+            let mut on = image::RgbaImage::from_pixel(1184, 740, image::Rgba([11, 15, 22, 255]));
+            let big = image::imageops::resize(&dog, 1184, 740, image::imageops::FilterType::Lanczos3);
+            image::imageops::overlay(&mut on, &big, 0, 0);
+            on.save(std::path::Path::new(&dir).join("logo-dog.png")).unwrap();
+        }
+        let seen = |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| dog.get_pixel(x, y)[3] > 24).count();
+        // under the dog, where the picture has the tops of the word's letters
+        assert_eq!(seen(272, 330, 592, 370), 0, "the band of the word");
+        // the two upper corners, where the picture has the network
+        assert_eq!(seen(472, 0, 592, 70), 0, "the upper right corner");
+        assert_eq!(seen(0, 0, 80, 50), 0, "the upper left corner");
+        // the frame of the cut: nothing drawn runs into an edge, so nothing is seen cut off
+        assert_eq!((seen(0, 0, 592, 2), seen(0, 368, 592, 370), seen(0, 0, 2, 370), seen(590, 0, 592, 370)), (0, 0, 0, 0), "the edges of the cut: top, bottom, left, right");
+        // the black of the picture is not a box: most of the cut is transparent, the dog's lines are not
+        let all = seen(0, 0, 592, 370);
+        assert!(all > 8_000 && all < 70_000, "{all} pixels seen of {}", 592 * 370);
+        // the dog is whole: its muzzle on the left, its ear in the middle, the fur on the right
+        assert!(seen(0, 100, 140, 280) > 300 && seen(220, 20, 420, 220) > 600 && seen(420, 160, 580, 340) > 300);
+    }
+
     /// Every view of the window, at three sizes, as PNGs in the folder
     /// `MASSTIN_VIEW_TEST_SHOTS` names:
     /// `MASSTIN_VIEW_TEST_SHOTS=/tmp/shots cargo test --lib -- --ignored pictures_of_every_view`.

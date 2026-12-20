@@ -685,6 +685,8 @@ impl Viewer {
             ui.horizontal(|ui| {
                 ui.label(theme::semibold("Filters", 15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // (the pane's scroll bar is drawn over its right edge: the word keeps clear of it)
+                    ui.add_space(10.0);
                     if ui.add(egui::Button::new(egui::RichText::new("reset").color(theme::MUTED).size(12.0)).frame(false)).clicked() {
                         let limit = self.draft.limit;
                         self.draft = Filter::default();
