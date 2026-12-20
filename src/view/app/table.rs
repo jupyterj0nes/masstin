@@ -410,6 +410,70 @@ impl RowPanel {
     }
 }
 
+/// A narrowing of the Timeline's rows under way on a thread of its own.
+pub(super) struct NarrowJob {
+    /// what the rows are for: the same key the rows shown are kept under
+    key: (String, usize, usize, u64),
+    rx: std::sync::mpsc::Receiver<Result<Vec<(u16, u32)>, String>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// bytes of the files read so far
+    done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: u64,
+    rows: usize,
+    started: std::time::Instant,
+}
+
+/// The rows of these files that the scope (rows in the files' order, when
+/// there is one) and the filters leave, read from the files once. `done`
+/// counts the bytes read; None when `cancel` was set meanwhile.
+pub(super) fn narrow_rows(files: &[(u16, String, u64)], scope: Option<&[(u16, u32)]>, find: &str, filters: &[RowFilter], cancel: &std::sync::atomic::AtomicBool, done: &std::sync::atomic::AtomicU64) -> Result<Option<Vec<(u16, u32)>>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::new();
+    for (f, path, len) in files {
+        let within: Option<&[(u16, u32)]> = scope.map(|s| {
+            let a = s.partition_point(|r| r.0 < *f);
+            let b = s.partition_point(|r| r.0 <= *f);
+            &s[a..b]
+        });
+        if within.is_some_and(|w| w.is_empty()) {
+            done.fetch_add(*len, Relaxed);
+            continue;
+        }
+        let rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?);
+        let (mut next, mut read) = (0usize, 0u64);
+        // line 0 of the file is the header: data row k is file line k + 1
+        for (k, line) in crate::csv_out::records(rd).enumerate() {
+            let line = line.map_err(|e| format!("{}: {}", path, e))?;
+            read += line.len() as u64 + 1;
+            if k % 4096 == 0 {
+                if cancel.load(Relaxed) {
+                    return Ok(None);
+                }
+                done.fetch_add(std::mem::take(&mut read), Relaxed);
+            }
+            if k == 0 {
+                continue;
+            }
+            let row = (k - 1) as u32;
+            if let Some(w) = within {
+                while next < w.len() && w[next].1 < row {
+                    next += 1;
+                }
+                if next >= w.len() {
+                    break;
+                }
+                if w[next].1 != row {
+                    continue;
+                }
+            }
+            if row_passes(line.trim_end_matches(['\r', '\n']), find, filters) {
+                out.push((*f, row));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// The rows the table is narrowed to: those of a connection or of a host.
 pub(super) struct TableScope {
     pub label: String,
@@ -544,57 +608,160 @@ impl Viewer {
 
     /// The rows shown (file, row): every row of the open files, or the
     /// rows the table is narrowed to, that hold the find box; cached.
+    /// Whether the rows of the Timeline are being narrowed away from the window.
+    pub(super) fn table_filtering(&self) -> bool {
+        self.table_narrow.is_some()
+    }
+
+    /// The rows of the Timeline: every row, or the ones the scope and the
+    /// filters leave. Narrowing reads the rows from the files, so it costs
+    /// by the row: up to [`Viewer::table_sync_max`] rows it is done here,
+    /// in the frame; past that a thread does it, the rows shown stay the
+    /// ones they were until it ends, and the bar over the table says how far
+    /// it is, with a Cancel that puts the filters back as they were.
     pub(super) fn table_raw_rows(&mut self) -> std::rc::Rc<Vec<(u16, u32)>> {
         let key = (String::new(), self.store.files.len(), self.store.rows_total, self.table_scope_gen);
-        if self.table_raw_key != key {
-            let mut out = Vec::new();
-            let filters = self.table_filters.clone();
-            let plain = key.0.is_empty() && filters.is_empty();
-            match &self.table_scope {
-                Some(sc) if plain => out = sc.rows.clone(),
-                Some(sc) => {
-                    let mut k = 0usize;
-                    while k < sc.rows.len() {
-                        let f = sc.rows[k].0;
-                        let mut j = k;
-                        while j < sc.rows.len() && sc.rows[j].0 == f {
-                            j += 1;
-                        }
-                        let lines: Vec<u32> = sc.rows[k..j].iter().map(|r| r.1).collect();
-                        match self.store.raw_texts(f, &lines) {
-                            Ok(texts) => out.extend(lines.iter().zip(texts).filter(|(_, t)| row_passes(t, &key.0, &filters)).map(|(l, _)| (f, *l))),
+        if self.table_raw_key == key {
+            return self.table_raw_rows.clone();
+        }
+        // a narrowing under way for rows that are no longer the ones wanted
+        if self.table_narrow.as_ref().is_some_and(|j| j.key != key) {
+            self.stop_narrowing();
+        }
+        let filters = self.table_filters.clone();
+        let plain = key.0.is_empty() && filters.is_empty();
+        let to_read = match &self.table_scope {
+            Some(sc) => sc.rows.len(),
+            None => self.store.rows_total,
+        };
+        if !plain && to_read > self.table_sync_max {
+            if self.table_narrow.is_none() {
+                self.table_narrow = Some(self.start_narrowing(key.clone(), filters));
+            }
+            let job = self.table_narrow.as_ref().unwrap();
+            match job.rx.try_recv() {
+                Ok(Ok(out)) => {
+                    self.table_narrow = None;
+                    self.install_table_rows(out, key);
+                }
+                Ok(Err(e)) => {
+                    self.table_narrow = None;
+                    self.status = format!("Cannot read the timeline to filter it: {}", e);
+                    self.install_table_rows(Vec::new(), key);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.table_narrow = None;
+                    self.status = "The filtering stopped before it ended".to_string();
+                    self.install_table_rows(Vec::new(), key);
+                }
+            }
+            return self.table_raw_rows.clone();
+        }
+        let mut out = Vec::new();
+        match &self.table_scope {
+            Some(sc) if plain => out = sc.rows.clone(),
+            Some(sc) => {
+                let mut k = 0usize;
+                while k < sc.rows.len() {
+                    let f = sc.rows[k].0;
+                    let mut j = k;
+                    while j < sc.rows.len() && sc.rows[j].0 == f {
+                        j += 1;
+                    }
+                    let lines: Vec<u32> = sc.rows[k..j].iter().map(|r| r.1).collect();
+                    match self.store.raw_texts(f, &lines) {
+                        Ok(texts) => out.extend(lines.iter().zip(texts).filter(|(_, t)| row_passes(t, &key.0, &filters)).map(|(l, _)| (f, *l))),
+                        Err(e) => self.status = format!("Cannot read {}: {}", self.store.files[f as usize].path, e),
+                    }
+                    k = j;
+                }
+            }
+            None => {
+                for f in 0..self.store.files.len() as u16 {
+                    if plain {
+                        out.extend((0..self.store.file_rows(f) as u32).map(|l| (f, l)));
+                    } else {
+                        match self.store.file_rows_where(f, &|t| row_passes(t, &key.0, &filters)) {
+                            Ok(v) => out.extend(v.into_iter().map(|l| (f, l))),
                             Err(e) => self.status = format!("Cannot read {}: {}", self.store.files[f as usize].path, e),
                         }
-                        k = j;
-                    }
-                }
-                None => {
-                    for f in 0..self.store.files.len() as u16 {
-                        if plain {
-                            out.extend((0..self.store.file_rows(f) as u32).map(|l| (f, l)));
-                        } else {
-                            match self.store.file_rows_where(f, &|t| row_passes(t, &key.0, &filters)) {
-                                Ok(v) => out.extend(v.into_iter().map(|l| (f, l))),
-                                Err(e) => self.status = format!("Cannot read {}: {}", self.store.files[f as usize].path, e),
-                            }
-                        }
                     }
                 }
             }
-            // the row picked stays picked while it is among the rows shown (a
-            // filter added or taken off does not lose the place); the rows are
-            // in the files' order, so each is looked for by halves
-            if self.table_sel.is_some_and(|s| out.binary_search(&s).is_err()) {
-                self.table_sel = None;
-            }
-            self.table_multi.retain(|r| out.binary_search(r).is_ok());
-            self.table_reveal = true;
-            self.table_raw_longest = out.iter().map(|r| r.1).max().unwrap_or(0);
-            self.table_raw_rows = std::rc::Rc::new(out);
-            self.table_raw_cache.clear();
-            self.table_raw_key = key;
         }
+        self.install_table_rows(out, key);
         self.table_raw_rows.clone()
+    }
+
+    /// These rows are the ones the Timeline shows from now on.
+    fn install_table_rows(&mut self, out: Vec<(u16, u32)>, key: (String, usize, usize, u64)) {
+        // the row picked stays picked while it is among the rows shown (a
+        // filter added or taken off does not lose the place); the rows are
+        // in the files' order, so each is looked for by halves
+        if self.table_sel.is_some_and(|s| out.binary_search(&s).is_err()) {
+            self.table_sel = None;
+        }
+        self.table_multi.retain(|r| out.binary_search(r).is_ok());
+        self.table_reveal = true;
+        self.table_raw_longest = out.iter().map(|r| r.1).max().unwrap_or(0);
+        self.table_raw_rows = std::rc::Rc::new(out);
+        self.table_raw_cache.clear();
+        self.table_raw_key = key;
+        self.table_shown = (self.table_filters.clone(), self.table_scope.as_ref().map(|s| TableScope { label: s.label.clone(), rows: s.rows.clone() }));
+    }
+
+    /// A thread that reads the rows and keeps the ones the scope and the
+    /// filters leave.
+    fn start_narrowing(&self, key: (String, usize, usize, u64), filters: Vec<RowFilter>) -> NarrowJob {
+        let files: Vec<(u16, String, u64)> = self.store.files.iter().enumerate().map(|(k, f)| (k as u16, f.path.clone(), f.len)).collect();
+        let total: u64 = files.iter().map(|f| f.2).sum();
+        let scope = self.table_scope.as_ref().map(|s| s.rows.clone());
+        let rows = scope.as_ref().map_or(self.store.rows_total, |s| s.len());
+        let (cancel, done) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c2, d2, find) = (cancel.clone(), done.clone(), key.0.clone());
+        let spawned = std::thread::Builder::new().name("masstin-filter".into()).spawn(move || {
+            if let Some(r) = narrow_rows(&files, scope.as_deref(), &find, &filters, &c2, &d2).transpose() {
+                let _ = tx.send(r);
+            }
+        });
+        if let Err(e) = spawned {
+            // no thread to be had: said, instead of a bar that never ends
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let _ = tx2.send(Err(format!("no thread could be started: {}", e)));
+            return NarrowJob { key, rx: rx2, cancel, done, total, rows, started: std::time::Instant::now() };
+        }
+        NarrowJob { key, rx, cancel, done, total, rows, started: std::time::Instant::now() }
+    }
+
+    /// The narrowing under way is told to stop; its thread ends at its next look.
+    fn stop_narrowing(&mut self) {
+        if let Some(job) = self.table_narrow.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Cancel on the bar: the narrowing stops and the filters and the scope
+    /// go back to the ones of the rows shown.
+    pub(super) fn cancel_narrowing(&mut self) {
+        if self.table_narrow.is_none() {
+            return;
+        }
+        self.stop_narrowing();
+        self.table_filters = self.table_shown.0.clone();
+        self.table_scope = self.table_shown.1.as_ref().map(|s| TableScope { label: s.label.clone(), rows: s.rows.clone() });
+        // the rows shown are the ones of these filters: nothing to read again
+        self.table_scope_gen += 1;
+        self.table_raw_key.3 = self.table_scope_gen;
+        self.status = "Filtering cancelled: the rows are the ones shown before".to_string();
+    }
+
+    /// How far the narrowing under way is, 0 to 1, and how many rows it reads.
+    pub(super) fn narrowing_progress(&self) -> Option<(f32, usize, f32)> {
+        let j = self.table_narrow.as_ref()?;
+        let done = j.done.load(std::sync::atomic::Ordering::Relaxed);
+        Some((if j.total == 0 { 0.0 } else { (done as f32 / j.total as f32).clamp(0.0, 1.0) }, j.rows, j.started.elapsed().as_secs_f32()))
     }
 
     /// The width each column needs for what it holds among the rows shown,
@@ -1082,6 +1249,24 @@ impl Viewer {
                     }
                 });
             });
+        }
+        // a narrowing under way: how far it is, and a way out of it
+        if let Some((part, rows, secs)) = self.narrowing_progress() {
+            let mut cancel = false;
+            egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::ProgressBar::new(part).desired_width(220.0).desired_height(6.0).fill(theme::CYAN));
+                    ui.label(egui::RichText::new(format!("Filtering {} rows… {:.0} %{}", group_digits(rows), part * 100.0, if secs >= 2.0 { format!(" · {:.0} s", secs) } else { String::new() })).color(theme::MUTED).small());
+                    if ui.small_button("Cancel").on_hover_text("Stop reading the rows and go back to the ones shown, with the filters as they were").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if cancel {
+                self.cancel_narrowing();
+            }
+            // looked at again shortly: the thread says nothing to the window by itself
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         theme::hairline(ui);
         let (act, from_rows) = self.timeline_rows(ui);

@@ -248,8 +248,49 @@ impl Store {
         for p in paths {
             std::fs::File::open(p).map_err(|e| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: {}", p, e))))?;
         }
+        // will it fit? Said before reading, not found out when the system
+        // ends the process
+        let sizes: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if std::env::var_os("MASSTIN_VIEW_ANY_SIZE").is_none() {
+            if let Err(need) = fits_in_memory(sizes, crate::threads::available_memory()) {
+                let gb = |b: u64| format!("{:.1} GB", b as f64 / 1_073_741_824.0);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    crate::view::codes::msg(
+                        crate::view::codes::MEMORY,
+                        format!(
+                            "{} ({} on disk) takes about {} of memory to open and this machine has {} free: it will not fit, and it is not read. Open a part of it (`masstin -a merge -f FILE --start-time \"YYYY-MM-DD HH:MM:SS\" --end-time … -o part.csv` writes the rows of a period), free memory, or set MASSTIN_VIEW_ANY_SIZE=1 to read it whatever it takes",
+                            paths.join(", "),
+                            gb(sizes),
+                            gb(need),
+                            gb(crate::threads::available_memory().unwrap_or(0))
+                        ),
+                    ),
+                ));
+            }
+        }
+        let clock = std::time::Instant::now();
+        let debug = std::env::var_os("MASSTIN_VIEW_DEBUG").is_some();
         let ambiguous = ambiguous_short_names(paths).map_err(|e| std::io::Error::new(e.kind(), crate::view::codes::msg(crate::view::codes::OPEN, format!("{}: cannot be read: {}", paths.join(", "), e))))?;
-        let resolved: HashMap<String, (String, u32, f64)> = ip_names_for_csv(paths, alpha).unwrap_or_default();
+        if debug {
+            eprintln!("[view] read: short names {:.0} ms", clock.elapsed().as_secs_f64() * 1000.0);
+        }
+        // Whose each address is (the hunt's same-login test) reads the files
+        // twice by itself and took half the time of opening a timeline, with
+        // the rows waiting for it. It is worked out on a thread of its own
+        // while the rows are read here: the rows keep each host under the
+        // name the file gives it, and the hosts get their label (the machine
+        // an address is, a merge by hand) once both are done.
+        let addresses = {
+            let (paths, started) = (paths.to_vec(), clock);
+            std::thread::Builder::new().name("masstin-addresses".into()).spawn(move || {
+                let r: HashMap<String, (String, u32, f64)> = ip_names_for_csv(&paths, alpha).unwrap_or_default();
+                if debug {
+                    eprintln!("[view] read: addresses {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+                }
+                r
+            })
+        };
         let mut manual: HashMap<String, String> = merges.iter().map(|(f, i)| (f.trim().to_uppercase(), i.trim().to_uppercase())).filter(|(f, i)| !f.is_empty() && !i.is_empty() && f != i).collect();
         // follow chains: A -> B, B -> C gives A -> C
         for _ in 0..16 {
@@ -267,30 +308,24 @@ impl Store {
                 break;
             }
         }
-        let mut hosts = Interner::default();
-        let mut aliases: Vec<Vec<String>> = Vec::new();
+        // the hosts as the files name them, and each name a host came with
+        // the first time it did: (raw host, its full name or nothing), in the
+        // order read. The labels are given from this list afterwards, in the
+        // same order the rows would have given them.
+        let mut raws = Interner::default();
+        let mut fulls_of: Vec<Vec<String>> = Vec::new();
+        let mut came_as: Vec<(u32, String)> = Vec::new();
         // `full`: the name as the file writes it (`SRV01.corp.example`), so the
         // host answers to it too wherever a host is named (a search, a
         // neighbourhood, `--focus`); empty when the row gives none
-        // the host a raw name is, by its label
-        let label_of = |raw: &str| -> String {
-            let label = resolved.get(raw).map(|r| r.0.as_str()).unwrap_or(raw);
-            // a machine account named as a computer (`PTR-SRV01$`) is that computer
-            let label = label.strip_suffix('$').filter(|l| !l.is_empty()).unwrap_or(label);
-            manual.get(&label.to_uppercase()).map(String::as_str).unwrap_or(label).to_string()
-        };
-        let mut host_of = |raw: &str, full: &str, hosts: &mut Interner| -> u32 {
-            let label = label_of(raw);
-            let label = label.as_str();
-            let id = hosts.id(label);
-            if aliases.len() <= id as usize {
-                aliases.push(vec![label.to_string()]);
-            }
-            if !aliases[id as usize].iter().any(|a| a == raw) {
-                aliases[id as usize].push(raw.to_string());
-            }
-            if !full.is_empty() && !aliases[id as usize].iter().any(|a| a.eq_ignore_ascii_case(full)) {
-                aliases[id as usize].push(full.to_string());
+        let mut raw_host = |raw: &str, full: &str| -> u32 {
+            let id = raws.id(raw);
+            if fulls_of.len() <= id as usize {
+                fulls_of.push(if full.is_empty() { Vec::new() } else { vec![full.to_string()] });
+                came_as.push((id, full.to_string()));
+            } else if !full.is_empty() && !fulls_of[id as usize].iter().any(|f| f == full) {
+                fulls_of[id as usize].push(full.to_string());
+                came_as.push((id, full.to_string()));
             }
             id
         };
@@ -381,7 +416,7 @@ impl Store {
                 if lid != 0 && result_code(b[2].trim(), b[3].trim()) == R_LOGOFF {
                     let host = short_name(&clean_host(&b[1]), &ambiguous);
                     if !host.is_empty() {
-                        logoffs.push((logoff_hosts.id(&label_of(&host)), lid, t));
+                        logoffs.push((logoff_hosts.id(&host), lid, t));
                     }
                 }
                 let (origin, dest, _acct, _cls) = match row_key(&b, &ambiguous) {
@@ -399,8 +434,8 @@ impl Store {
                     let c = clean_host(cell).to_uppercase();
                     if c.contains('.') && c.parse::<std::net::IpAddr>().is_err() && short_name(&c, &ambiguous) == keyed { c } else { String::new() }
                 };
-                let src = host_of(&origin, &full_of(&b[7], &origin), &mut hosts);
-                let dst = host_of(&dest, &full_of(&b[1], &dest), &mut hosts);
+                let src = raw_host(&origin, &full_of(&b[7], &origin));
+                let dst = raw_host(&dest, &full_of(&b[1], &dest));
                 let (hunt, score, why, verdict) = if layout == Layout::V19 && p.len() >= 19 {
                     let h = hunt_code(p[14].trim());
                     let q: f32 = csv_out::score_of_text(&p[15], header_has_q).map(|s| s as f32).unwrap_or(f32::NAN);
@@ -444,6 +479,43 @@ impl Store {
             }
             files.push(FileInfo { path: path.clone(), layout, rows, len: meta.len(), mtime: meta.modified().ok(), offsets, edge_range: (first_edge, edges.len() as u32) });
         }
+        if debug {
+            eprintln!("[view] read: rows {:.0} ms", clock.elapsed().as_secs_f64() * 1000.0);
+        }
+        // the labels: each raw host is the machine its address was found to
+        // be, or the one a merge by hand names, or itself
+        let resolved: HashMap<String, (String, u32, f64)> = addresses.ok().and_then(|h| h.join().ok()).unwrap_or_else(|| ip_names_for_csv(paths, alpha).unwrap_or_default());
+        let label_of = |raw: &str| -> String {
+            let label = resolved.get(raw).map(|r| r.0.as_str()).unwrap_or(raw);
+            // a machine account named as a computer (`PTR-SRV01$`) is that computer
+            let label = label.strip_suffix('$').filter(|l| !l.is_empty()).unwrap_or(label);
+            manual.get(&label.to_uppercase()).map(String::as_str).unwrap_or(label).to_string()
+        };
+        let mut hosts = Interner::default();
+        let mut aliases: Vec<Vec<String>> = Vec::new();
+        let mut host_of_raw: Vec<u32> = vec![u32::MAX; raws.len()];
+        for (rid, full) in &came_as {
+            let raw = raws.name(*rid);
+            let label = label_of(raw);
+            let id = hosts.id(&label);
+            if aliases.len() <= id as usize {
+                aliases.push(vec![label.clone()]);
+            }
+            if !aliases[id as usize].iter().any(|a| a == raw) {
+                aliases[id as usize].push(raw.to_string());
+            }
+            if !full.is_empty() && !aliases[id as usize].iter().any(|a| a.eq_ignore_ascii_case(full)) {
+                aliases[id as usize].push(full.clone());
+            }
+            host_of_raw[*rid as usize] = id;
+        }
+        for e in edges.iter_mut() {
+            e.src = host_of_raw[e.src as usize];
+            e.dst = host_of_raw[e.dst as usize];
+        }
+        if debug {
+            eprintln!("[view] read: labels {:.0} ms", clock.elapsed().as_secs_f64() * 1000.0);
+        }
         let mut by_time: Vec<u32> = (0..edges.len() as u32).collect();
         by_time.sort_unstable_by_key(|&i| (edges[i as usize].t, i));
         let n = hosts.len();
@@ -453,7 +525,7 @@ impl Store {
         let t_max = by_time.last().map(|&i| edges[i as usize].t).unwrap_or(0);
         // each logon's session: its logoff is the first one after it on the
         // same host with the same logon ID
-        let host_id: Vec<Option<u32>> = logoff_hosts.names.iter().map(|n| hosts.get(n)).collect();
+        let host_id: Vec<Option<u32>> = logoff_hosts.names.iter().map(|n| hosts.get(&label_of(n))).collect();
         let mut ends: Vec<(u32, u64, i64)> = logoffs.into_iter().filter_map(|(h, id, t)| host_id[h as usize].map(|h| (h, id, t))).collect();
         ends.sort_unstable();
         let mut session = vec![u32::MAX; edges.len()];
@@ -873,6 +945,22 @@ impl Store {
             }
         }
         Ok(written)
+    }
+}
+
+/// The memory a timeline takes once read, for each byte it has on disk:
+/// measured at 3.4 on a timeline of two million rows (227 MB on disk, 761 MB
+/// at the most while it is read), rounded up.
+pub const MEMORY_PER_BYTE: f64 = 4.0;
+
+/// Whether timelines of `bytes` on disk fit in the memory that is free.
+/// Err: the memory they take. A machine that does not say what it has free
+/// is not second-guessed, and neither is a timeline under 64 MB.
+pub fn fits_in_memory(bytes: u64, available: Option<u64>) -> Result<(), u64> {
+    let need = (bytes as f64 * MEMORY_PER_BYTE) as u64;
+    match available {
+        Some(free) if bytes >= 64 << 20 && need > free => Err(need),
+        _ => Ok(()),
     }
 }
 

@@ -466,6 +466,13 @@ pub struct Viewer {
     /// the highest line among the rows shown: what the margin is as wide as
     table_raw_longest: u32,
     table_raw_key: (String, usize, usize, u64),
+    /// the most rows the Timeline narrows inside a frame; more are read by a
+    /// thread, with the bar and its Cancel
+    table_sync_max: usize,
+    /// the narrowing a thread is doing now
+    table_narrow: Option<table::NarrowJob>,
+    /// the filters and the scope of the rows shown: where Cancel goes back to
+    table_shown: (Vec<table::RowFilter>, Option<table::TableScope>),
     /// Timeline mode: the row whose detail the side panel shows, with what
     /// is being written on it
     row_panel: Option<table::RowPanel>,
@@ -1347,6 +1354,9 @@ impl Viewer {
             table_raw_rows: std::rc::Rc::new(Vec::new()),
             table_raw_longest: 0,
             table_raw_key: (String::new(), usize::MAX, 0, 0),
+            table_sync_max: 100_000,
+            table_narrow: None,
+            table_shown: (Vec::new(), None),
             row_panel: None,
             row_drafts: HashMap::new(),
             table_view: (0.0, 0.0),

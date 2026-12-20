@@ -60,6 +60,8 @@ pub const STATE_ADOPT: &str = crate::timeline_file::E_ADOPT;
 pub const STATE_BUSY: &str = crate::timeline_file::E_BUSY;
 /// `-a state --part` that names no part kept.
 pub const STATE_PART: &str = crate::timeline_file::E_PART;
+/// A timeline that takes more memory than the machine has free.
+pub const MEMORY: &str = "E-VIEW-MEMORY";
 /// OpenGL could not open the window and the CPU could not draw it either.
 pub const WINDOW: &str = "E-VIEW-WINDOW";
 
@@ -91,6 +93,7 @@ pub const ALL: &[(&str, &str)] = &[
     (STATE_ADOPT, "a file of an older version could not be taken into the one file"),
     (STATE_BUSY, "another program kept writing the file of what is kept"),
     (STATE_PART, "--part that names no part kept"),
+    (MEMORY, "a timeline that does not fit in the memory that is free"),
     (WINDOW, "neither OpenGL nor the CPU could open the window"),
 ];
 

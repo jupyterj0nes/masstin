@@ -646,4 +646,183 @@ mod family_tests {
         assert!(after.ends_with(",suspicious,\r\n"), "{:?}", &after[after.len() - 30..]);
         assert_eq!(after.matches("\r\n").count(), 3);
     }
+    /// Past a number of rows the Timeline is narrowed by a thread: the
+    /// frames go on meanwhile with the rows shown before, the bar says how
+    /// far it is, and the rows it ends with are the ones the frame's own
+    /// narrowing gives.
+    #[test]
+    fn a_large_table_is_filtered_away_from_the_window() {
+        let rows: Vec<String> = (0..3000u32).map(|k| row(1 + (k / 24) % 28, k % 24, "WS01", &format!("SRV{:02}", k % 40), if k % 7 == 0 { "alice" } else { "bob" }, "SUCCESSFUL_LOGON", "", ",,,,")).collect();
+        let dir = scratch("narrow");
+        let csv = write_csv(&dir, "WS01.csv", &rows, "\n");
+        // in the frame, as a small timeline does it
+        let mut small = Rig::open_file("narrow", &csv);
+        small.v.show_table = true;
+        small.frames(2);
+        small.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+        small.frame();
+        assert!(!small.v.table_filtering());
+        let want = small.v.table_raw_rows();
+        assert_eq!(want.len(), 429);
+        // by a thread, as a timeline of millions does it
+        let mut rig = Rig::open_file("narrow", &csv);
+        rig.v.show_table = true;
+        rig.v.table_sync_max = 0;
+        rig.frames(2);
+        assert_eq!(rig.v.table_raw_rows().len(), 3000, "every row: nothing to read for that");
+        rig.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+        rig.frame();
+        let mut waited = 0;
+        while rig.v.table_filtering() {
+            assert!(rig.sees("Filtering 3,000 rows") || !rig.v.table_filtering(), "the bar says what is going on: {:?}", rig.texts.iter().filter(|t| t.contains("Filter")).collect::<Vec<_>>());
+            assert!(rig.repaint_after.is_some(), "the window looks again by itself while the thread works");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rig.frame();
+            waited += 1;
+            assert!(waited < 2000, "the filtering never ended");
+        }
+        assert_eq!(*rig.v.table_raw_rows(), *want, "the same rows as narrowed in the frame");
+        assert!(!rig.sees("Filtering 3,000 rows"));
+        // a scope (the rows of a connection) and a filter on it
+        let scope: Vec<(u16, u32)> = (0..3000u32).filter(|k| k % 2 == 0).map(|k| (0u16, k)).collect();
+        small.v.show_rows_in_timeline("half".into(), scope.clone());
+        small.frame();
+        rig.v.show_rows_in_timeline("half".into(), scope);
+        rig.frame();
+        while rig.v.table_filtering() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rig.frame();
+        }
+        assert_eq!(*rig.v.table_raw_rows(), *small.v.table_raw_rows());
+        assert_eq!(rig.v.table_raw_rows().len(), 215);
+    }
+
+    #[test]
+    fn a_filtering_under_way_can_be_cancelled() {
+        let files = |dir: &std::path::Path| -> Vec<(u16, String, u64)> { vec![(0, dir.join("WS01.csv").to_string_lossy().to_string(), 0)] };
+        let rows: Vec<String> = (0..20_000u32).map(|k| row(1 + (k / 24) % 28, k % 24, "WS01", "SRV01", if k % 2 == 0 { "alice" } else { "bob" }, "SUCCESSFUL_LOGON", "", ",,,,")).collect();
+        let dir = scratch("narrow-cancel");
+        let csv = write_csv(&dir, "WS01.csv", &rows, "\n");
+        let (cancel, done) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let filters = vec![table::RowFilter::parse_strict("+alice").unwrap()];
+        // run to the end: the rows, and the bytes of the file counted
+        let all = table::narrow_rows(&files(&dir), None, "", &filters, &cancel, &done).unwrap().unwrap();
+        assert_eq!(all.len(), 10_000);
+        let size = std::fs::metadata(&csv).unwrap().len();
+        assert!(done.load(std::sync::atomic::Ordering::Relaxed) > size * 3 / 4, "the progress follows the file");
+        // told to stop: it gives nothing
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(table::narrow_rows(&files(&dir), None, "", &filters, &cancel, &done).unwrap().is_none());
+        // a file that is gone is said, not taken for no rows
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(table::narrow_rows(&[(0, dir.join("gone.csv").to_string_lossy().to_string(), 0)], None, "", &filters, &cancel, &done).is_err());
+        // Cancel on the bar: the filters go back to the ones of the rows shown
+        let mut rig = Rig::open_file("narrow-cancel", &csv);
+        rig.v.show_table = true;
+        rig.v.table_sync_max = 0;
+        rig.frames(2);
+        rig.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+        let _ = rig.v.table_raw_rows();
+        if rig.v.table_filtering() {
+            rig.v.cancel_narrowing();
+            rig.frames(2);
+            assert!(!rig.v.table_filtering());
+            assert!(rig.v.table_filters.is_empty(), "the filter that was being applied is taken off");
+            assert_eq!(rig.v.table_raw_rows().len(), 20_000, "the rows are the ones shown before");
+            assert!(rig.v.status.contains("cancelled"), "{}", rig.v.status);
+        }
+    }
+
+    #[test]
+    fn a_timeline_that_does_not_fit_is_said_before_it_is_read() {
+        use crate::view::store::{fits_in_memory, MEMORY_PER_BYTE};
+        let (mb, gb) = (1u64 << 20, 1u64 << 30);
+        assert_eq!(fits_in_memory(227 * mb, Some(8 * gb)), Ok(()));
+        assert_eq!(fits_in_memory(4 * gb, Some(8 * gb)), Err((4.0 * MEMORY_PER_BYTE) as u64 * gb), "4 GB on disk take 16 of memory: more than the 8 free");
+        assert_eq!(fits_in_memory(2 * gb, Some(8 * gb)), Ok(()), "exactly what is free still fits");
+        assert_eq!(fits_in_memory(40 * mb, Some(mb)), Ok(()), "a small timeline is never refused");
+        assert_eq!(fits_in_memory(400 * gb, None), Ok(()), "a system that does not say what is free is not second-guessed");
+        // what the measurement gave, with room: 761 MB for 227 MB on disk
+        assert!(MEMORY_PER_BYTE >= 761.0 / 227.0);
+    }
+
+    /// The measurements of a large timeline, on demand: `MASSTIN_BENCH_CSV`
+    /// names it. Run alone, in a release build:
+    /// `cargo test --release --lib -- --ignored --nocapture measure_a_large_timeline`.
+    /// Prints the time to read it, to the first picture, to the first
+    /// picture of the Timeline, to filter it, and of a still frame.
+    #[test]
+    #[ignore]
+    fn measure_a_large_timeline() {
+        let Some(csv) = std::env::var_os("MASSTIN_BENCH_CSV").map(std::path::PathBuf::from) else { return };
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let files = vec![csv.to_string_lossy().to_string()];
+        let store = Store::load(&files, 0.05).unwrap();
+        let rows = store.rows_total;
+        println!("BENCH rows {}", rows);
+        println!("BENCH read_ms {:.0}", ms(t));
+        own_settings();
+        let ctx = egui::Context::default();
+        let opts = crate::view::Options { files, alpha: 0.05, focus: None, rows: None, events: Vec::new(), start: None, end: None, renderer: None, case: None, filters: Vec::new(), select: None, motion: false };
+        let v = Viewer::create(&ctx, "software · bench".to_string(), store, opts);
+        let render = Some((softwin::soft::EguiSoftwareRender::new(softwin::soft::ColorFieldOrder::Rgba), std::env::temp_dir()));
+        let mut rig = Rig { ctx, v, csv: csv.clone(), size: egui::vec2(1500.0, 940.0), time: 0.0, pointer: egui::pos2(-10.0, -10.0), held: Modifiers::NONE, widgets: Vec::new(), texts: Vec::new(), render, last: None, shots: 0, name: "bench".into(), focused: true, repaint_after: None };
+        rig.frame();
+        println!("BENCH first_picture_ms {:.0}", ms(t));
+        let t1 = std::time::Instant::now();
+        rig.v.show_table = true;
+        rig.frame();
+        println!("BENCH table_first_frame_ms {:.0}", ms(t1));
+        rig.frames(5);
+        let mut still: Vec<f64> = (0..30)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                rig.one_frame(Vec::new(), Modifiers::NONE);
+                ms(t)
+            })
+            .collect();
+        still.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("BENCH table_frame_ms median {:.2} worst {:.2}", still[15], still[29]);
+        // a filter: until the rows it leaves are the ones shown
+        let t2 = std::time::Instant::now();
+        rig.v.add_table_filter(table::RowFilter::parse_strict("+alice").unwrap());
+        let mut worst = 0.0f64;
+        let mut frames = 0;
+        loop {
+            let tf = std::time::Instant::now();
+            rig.one_frame(Vec::new(), Modifiers::NONE);
+            worst = worst.max(ms(tf));
+            frames += 1;
+            if !rig.v.table_filtering() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("BENCH filter_ms {:.0} (frames meanwhile {}, the longest {:.0} ms; rows left {})", ms(t2), frames, worst, rig.v.table_raw_rows().len());
+        rig.frames(3);
+        let t3 = std::time::Instant::now();
+        rig.v.show_table = false;
+        rig.frames(3);
+        println!("BENCH back_to_graph_ms {:.0}", ms(t3));
+        #[cfg(unix)]
+        {
+            // the most memory the process held (bytes on macOS, KiB on Linux)
+            #[repr(C)]
+            struct RUsage {
+                times: [i64; 4],
+                maxrss: i64,
+                rest: [i64; 13],
+            }
+            extern "C" {
+                fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+            }
+            let mut u = RUsage { times: [0; 4], maxrss: 0, rest: [0; 13] };
+            // SAFETY: the struct is as long as the system's `rusage`, and outlives the call
+            if unsafe { getrusage(0, &mut u) } == 0 {
+                let bytes = if cfg!(target_os = "macos") { u.maxrss } else { u.maxrss * 1024 };
+                println!("BENCH peak_memory_mb {:.0}", bytes as f64 / 1048576.0);
+            }
+        }
+    }
 }
