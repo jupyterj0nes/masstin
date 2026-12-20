@@ -517,7 +517,8 @@ mod tests {
         assert_eq!(run_pid("masstin-temp"), None);
         assert!(sys::alive(std::process::id()));
         // a stopped run's folders go, another's stay
-        let me = std::process::id();
+        // not this process's id: its folders are other tests' sorters at work
+        let me = u32::MAX - 7;
         let a = std::env::temp_dir().join(format!("masstin_rows_{}_999", me));
         std::fs::create_dir_all(a.join("x")).unwrap();
         std::fs::write(a.join("x").join("f"), b"12345").unwrap();

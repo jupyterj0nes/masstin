@@ -272,7 +272,8 @@ fn collect_ntuser_files(dir: &Path, results: &mut Vec<std::path::PathBuf>) {
         } else if path.is_file() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let upper = name.to_uppercase();
-            if upper.ends_with("_NTUSER.DAT") && !upper.contains(".LOG") {
+            // the ending already leaves the .LOG1/.LOG2 out; a profile may be named john.logan
+            if upper.ends_with("_NTUSER.DAT") {
                 results.push(path);
             }
         }

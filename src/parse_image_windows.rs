@@ -75,6 +75,18 @@ struct ImageOutcome {
 }
 
 /// Why an image was skipped, as the summary groups it.
+/// The unreadable entries one walk of an NTFS index is allowed before it stops.
+const UNREAD_INDEX_ENTRIES: u32 = 1024;
+
+/// Counts one unreadable entry of an index walk and says when the walk is to stop. A
+/// damaged subnode is skipped and the walk goes on; an entry whose own header is bad is
+/// handed back by the `ntfs` crate again and again without moving on (its node iterator
+/// returns the error before advancing), so a walk that only skipped would never end.
+fn gives_up(unread: &mut u32) -> bool {
+    *unread += 1;
+    *unread > UNREAD_INDEX_ENTRIES
+}
+
 fn skip_category(msg: &str) -> &'static str {
     if msg.contains("Incomplete VMDK") || msg.contains("VMDK descriptor") {
         "descriptor-only (missing -flat.vmdk)"
@@ -2353,8 +2365,9 @@ fn evtx_under<'n, T: Read + Seek>(ntfs: &'n ntfs::Ntfs, logs: ntfs::NtfsFile<'n>
     while let Some((dir, prefix, depth)) = dirs.pop() {
         let Ok(index) = dir.directory_index(fs) else { continue };
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(fs) {
-            let Ok(entry) = entry else { continue };
+            let Ok(entry) = entry else { if gives_up(&mut unread) { break } continue };
             let Some(Ok(file_name)) = entry.key() else { continue };
             // the 8.3 alias of a name listed in full
             if file_name.namespace() == ntfs::structured_values::NtfsFileNamespace::Dos {
@@ -2403,6 +2416,7 @@ fn extract_evtx_from_ntfs_partition<R: Read + Seek>(
 
         let mut found = false;
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(&mut partition_reader) {
             // A single corrupt index record (a damaged INDX, signature zeroed) must not
             // abort the whole path walk: skip the unreadable entry and keep looking for
@@ -2410,7 +2424,7 @@ fn extract_evtx_from_ntfs_partition<R: Read + Seek>(
             // below already do (and as an $MFT reader, which never walks the index, does
             // implicitly). Without this one bad INDX in a large directory like System32
             // loses every EVTX/UAL behind it.
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
+            let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
             if let Some(key) = entry.key() {
                 let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
@@ -2526,6 +2540,7 @@ fn extract_evtx_from_vss_store<R: Read + Seek>(
 
         let mut found = false;
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(store_reader) {
             // A single corrupt index record (a damaged INDX, signature zeroed) must not
             // abort the whole path walk: skip the unreadable entry and keep looking for
@@ -2533,7 +2548,7 @@ fn extract_evtx_from_vss_store<R: Read + Seek>(
             // below already do (and as an $MFT reader, which never walks the index, does
             // implicitly). Without this one bad INDX in a large directory like System32
             // loses every EVTX/UAL behind it.
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
+            let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
             if let Some(key) = entry.key() {
                 let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
@@ -2617,6 +2632,7 @@ fn extract_files_from_ntfs_path<R: Read + Seek>(
             .map_err(|e| format!("Cannot read directory index: {}", e))?;
         let mut found = false;
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(&mut partition_reader) {
             // A single corrupt index record (a damaged INDX, signature zeroed) must not
             // abort the whole path walk: skip the unreadable entry and keep looking for
@@ -2624,7 +2640,7 @@ fn extract_files_from_ntfs_path<R: Read + Seek>(
             // below already do (and as an $MFT reader, which never walks the index, does
             // implicitly). Without this one bad INDX in a large directory like System32
             // loses every EVTX/UAL behind it.
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
+            let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
             if let Some(key) = entry.key() {
                 let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
@@ -2647,8 +2663,9 @@ fn extract_files_from_ntfs_path<R: Read + Seek>(
 
     let mut count = 0;
     let mut entries = dir_index.entries();
+    let mut unread = 0u32;
     while let Some(entry) = entries.next(&mut partition_reader) {
-        let entry = match entry { Ok(e) => e, Err(_) => continue };
+        let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
         if let Some(key) = entry.key() {
             let file_name = match key { Ok(f) => f, Err(_) => continue };
             if file_name.namespace() == ntfs::structured_values::NtfsFileNamespace::Dos { continue; } // the 8.3 alias of a name listed in full
@@ -2713,6 +2730,7 @@ fn extract_all_files_from_ntfs_path<R: Read + Seek>(
             .map_err(|e| format!("Cannot read directory index: {}", e))?;
         let mut found = false;
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(&mut partition_reader) {
             // A single corrupt index record (a damaged INDX, signature zeroed) must not
             // abort the whole path walk: skip the unreadable entry and keep looking for
@@ -2720,7 +2738,7 @@ fn extract_all_files_from_ntfs_path<R: Read + Seek>(
             // below already do (and as an $MFT reader, which never walks the index, does
             // implicitly). Without this one bad INDX in a large directory like System32
             // loses every EVTX/UAL behind it.
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
+            let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
             if let Some(key) = entry.key() {
                 let file_name = match key { Ok(f) => f, Err(_) => continue };
                 let name = file_name.name().to_string_lossy();
@@ -2755,8 +2773,9 @@ fn extract_files_recursive<R: Read + Seek>(
     let mut subdirs: Vec<(String, ntfs::NtfsFileReference)> = Vec::new();
 
     let mut entries = dir_index.entries();
+    let mut unread = 0u32;
     while let Some(entry) = entries.next(reader) {
-        let entry = match entry { Ok(e) => e, Err(_) => continue };
+        let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
         if let Some(key) = entry.key() {
             let file_name = match key { Ok(f) => f, Err(_) => continue };
             if file_name.namespace() == ntfs::structured_values::NtfsFileNamespace::Dos { continue; } // the 8.3 alias of a name listed in full
@@ -2886,8 +2905,9 @@ fn extract_ntuser_dat_files<R: Read + Seek>(
             .map_err(|e| format!("Cannot read root index: {}", e))?;
         let mut found_dir = None;
         let mut entries = index.entries();
+        let mut unread = 0u32;
         while let Some(entry) = entries.next(&mut partition_reader) {
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
+            let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
             if let Some(key) = entry.key() {
                 let file_name = match key { Ok(f) => f, Err(_) => continue };
                 if file_name.namespace() == ntfs::structured_values::NtfsFileNamespace::Dos { continue; } // the 8.3 alias of a name listed in full
@@ -2918,8 +2938,9 @@ fn extract_ntuser_dat_files<R: Read + Seek>(
     let skip_profiles = ["Default", "Default User", "Public", "All Users", "desktop.ini"];
 
     let mut user_entries = users_index.entries();
+    let mut unread = 0u32;
     while let Some(entry) = user_entries.next(&mut partition_reader) {
-        let entry = match entry { Ok(e) => e, Err(_) => continue };
+        let entry = match entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
         if let Some(key) = entry.key() {
             let file_name = match key { Ok(f) => f, Err(_) => continue };
             if file_name.namespace() == ntfs::structured_values::NtfsFileNamespace::Dos { continue; } // the 8.3 alias of a name listed in full
@@ -2943,8 +2964,9 @@ fn extract_ntuser_dat_files<R: Read + Seek>(
 
             // Look for NTUSER.DAT in this user's profile
             let mut dir_entries = user_index.entries();
+            let mut unread = 0u32;
             while let Some(file_entry) = dir_entries.next(&mut partition_reader) {
-                let file_entry = match file_entry { Ok(e) => e, Err(_) => continue };
+                let file_entry = match file_entry { Ok(e) => e, Err(_) => { if gives_up(&mut unread) { break } continue } };
                 if let Some(fkey) = file_entry.key() {
                     let fname = match fkey { Ok(f) => f, Err(_) => continue };
                     let name = fname.name().to_string_lossy().to_string();
@@ -3003,6 +3025,20 @@ fn extract_ntuser_dat_files<R: Read + Seek>(
 
 #[cfg(test)]
 mod review_2026_11_tests {
+    /// A walk of an index that keeps being handed the same unreadable entry stops.
+    #[test]
+    fn an_index_walk_gives_up_after_its_share_of_unreadable_entries() {
+        let mut unread = 0u32;
+        let mut turns = 0u32;
+        // what the `ntfs` crate does with an entry whose header is bad: the same error, for ever
+        let mut stuck = std::iter::repeat(Err::<u8, ()>(()));
+        while let Some(entry) = stuck.next() {
+            turns += 1;
+            let _entry = match entry { Ok(e) => e, Err(_) => { if super::gives_up(&mut unread) { break } continue } };
+        }
+        assert_eq!(turns, super::UNREAD_INDEX_ENTRIES + 1);
+    }
+
     use super::*;
 
     /// A folder of Linux packages has nothing for the Windows half, which
