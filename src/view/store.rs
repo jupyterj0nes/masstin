@@ -487,7 +487,7 @@ impl Store {
         let resolved: HashMap<String, (String, u32, f64)> = addresses.ok().and_then(|h| h.join().ok()).unwrap_or_else(|| ip_names_for_csv(paths, alpha).unwrap_or_default());
         let label_of = |raw: &str| -> String {
             let label = resolved.get(raw).map(|r| r.0.as_str()).unwrap_or(raw);
-            // a machine account named as a computer (`PTR-SRV01$`) is that computer
+            // a machine account named as a computer (`SRV01$`) is that computer
             let label = label.strip_suffix('$').filter(|l| !l.is_empty()).unwrap_or(label);
             manual.get(&label.to_uppercase()).map(String::as_str).unwrap_or(label).to_string()
         };
