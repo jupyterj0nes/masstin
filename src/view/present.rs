@@ -12,7 +12,6 @@
 //! PNG frames, and MP4 through ffmpeg when it is on the PATH.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -247,17 +246,6 @@ pub fn speed_change(prev: &Step, step: &Step) -> Option<bool> {
 impl Default for Story {
     fn default() -> Self {
         Story { title: String::new(), timing: Timing::Fixed, step_secs: 0.8, compress: 600.0, min_gap: 0.3, max_gap: 3.0, group_secs: 2.0, pause_significant: 1.2, fade_old: false, show_clock: true, show_caption: true, show_counter: true, anonymise: false, hold_end: 3.0, steps: HashMap::new(), stretches: Vec::new(), logo: String::new(), logo_pos: LogoPos::BottomRight, logo_width: 0.12, logo_opacity: 0.9, logo_always: false, recording: Recording::default(), cinematic: false, look: Look::default() }
-    }
-}
-
-impl Story {
-    /// `timeline.csv` -> `timeline.story.json`: where older versions kept
-    /// the story of a timeline without a masstin file. Read once and taken
-    /// into the one file (`case::of_timeline`); never written now.
-    pub fn path_for(first_csv: &str) -> PathBuf {
-        let p = Path::new(first_csv);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
-        p.with_file_name(format!("{}.story.json", stem))
     }
 }
 

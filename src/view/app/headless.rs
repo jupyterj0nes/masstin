@@ -406,37 +406,72 @@ mod family_tests {
         assert_eq!(listed(&host), ["WS01.csv"]);
     }
 
-    #[test]
-    fn inside_a_case_the_window_takes_in_what_older_versions_left_next_to_the_timeline() {
-        let (case, host) = a_case("one-file-in-case-olds");
-        let csv = write_csv(&host, "WS01.masstin.csv", &eight(), "\n");
-        let c = csv.to_string_lossy().to_string();
-        // a per-timeline file of agentc00pr's with masstin's key, the doubled name, and a side file
-        std::fs::write(host.join("WS01.masstin.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}}"#).unwrap();
-        std::fs::write(crate::view::present::Story::path_for(&c), serde_json::to_string(&Story { title: "old story".into(), ..Default::default() }).unwrap()).unwrap();
-        let rig = Rig::open_file("one-file-in-case-olds", &csv);
+    /// What a build of before kept next to a timeline: the three side files, a
+    /// per-timeline file of agentc00pr's, the doubled name, each with something in it.
+    fn files_of_before(dir: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+        let files = [
+            ("WS01.views.json", r#"{"views": [], "subnets": [["10.0.0.0/24", "servers"]]}"#),
+            ("WS01.story.json", r#"{"title": "old story"}"#),
+            ("WS01.notes.json", r#"{"notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}"#),
+            ("WS01.masstin.agentc00pr", r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "story": {"title": "old story"}}}"#),
+            ("WS01.masstin.masstin", r#"{"masstin_case": 1, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}"#),
+        ];
+        files
+            .into_iter()
+            .map(|(n, text)| {
+                std::fs::write(dir.join(n), text).unwrap();
+                (dir.join(n), text.to_string())
+            })
+            .collect()
+    }
+
+    /// A session on a timeline with the files of a build of before next to it: none of them
+    /// is used, said, changed or removed, and what the session keeps goes to `kept`.
+    fn a_session_next_to_files_of_before(name: &str, csv: &std::path::Path, others: &[(std::path::PathBuf, String)]) {
+        let host = csv.parent().unwrap();
+        let before = listed(host);
+        let mut rig = Rig::open_file(name, csv);
+        rig.frames(2);
+        assert!(!rig.v.status.contains("E-VIEW-STATE") && !rig.v.status.contains(".json") && !rig.v.status.contains("agentc00pr") && !rig.v.status.contains("masstin.masstin"), "{}", rig.v.status);
+        assert!(rig.v.notes.notes.is_empty() && rig.v.story.title.is_empty() && rig.v.subnet_defs.is_empty(), "nothing of theirs is in use");
+        assert_eq!(listed(host), before, "opening made nothing and removed nothing");
+        rig.v.notes.add(NoteTarget::Free, "made now");
+        rig.v.save_notes().unwrap();
+        rig.v.story.title = "made now".into();
+        rig.v.save_story();
+        rig.frames(2);
         assert!(!rig.v.status.contains("E-VIEW-STATE"), "{}", rig.v.status);
-        assert_eq!(listed(&host), ["WS01.masstin.csv"]);
-        assert_eq!((rig.v.notes.notes[0].text.as_str(), rig.v.story.title.as_str()), ("from before", "old story"));
-        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(case.join("case.agentc00pr")).unwrap()).unwrap();
-        assert_eq!(whole["timelines"]["processed/WS01/masstin/WS01.masstin.csv"]["masstin"]["story"]["title"], "old story");
+        drop(rig);
+        for (p, text) in others {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), text, "{} is as it was", p.display());
+        }
     }
 
     #[test]
-    fn the_window_takes_the_side_files_of_older_versions_into_the_one_file() {
+    fn inside_a_case_the_window_does_not_look_at_what_a_build_of_before_left_next_to_the_timeline() {
+        let (case, host) = a_case("one-file-in-case-olds");
+        let csv = write_csv(&host, "WS01.masstin.csv", &eight(), "\n");
+        let mut others = files_of_before(&host);
+        std::fs::write(host.join("WS01.masstin"), r#"{"masstin_case": 1, "timeline": "WS01.masstin.csv", "story": {"title": "old story"}}"#).unwrap();
+        others.push((host.join("WS01.masstin"), std::fs::read_to_string(host.join("WS01.masstin")).unwrap()));
+        let before = listed(&host);
+        a_session_next_to_files_of_before("one-file-in-case-olds", &csv, &others);
+        assert_eq!(listed(&host), before, "next to the timeline nothing made, nothing removed");
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(case.join("case.agentc00pr")).unwrap()).unwrap();
+        let mine = &whole["timelines"]["processed/WS01/masstin/WS01.masstin.csv"]["masstin"];
+        assert_eq!((mine["story"]["title"].as_str(), mine["notes"].as_array().map(|a| a.len()), mine["notes"][0]["text"].as_str()), (Some("made now"), Some(1), Some("made now")));
+    }
+
+    #[test]
+    fn the_window_does_not_look_at_what_a_build_of_before_left_next_to_the_timeline() {
         let dir = scratch("one-file-sides");
-        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
-        let c = csv.to_string_lossy().to_string();
-        std::fs::write(crate::view::notes::Notes::path_for(&c), r#"{"notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "from before"}]}"#).unwrap();
-        std::fs::write(crate::view::present::Story::path_for(&c), serde_json::to_string(&Story { title: "old story".into(), ..Default::default() }).unwrap()).unwrap();
-        std::fs::write(ViewsFile::path_for(&c), r#"{"views": [], "subnets": [["10.0.0.0/24", "servers"]]}"#).unwrap();
-        // (and a per-timeline file of agentc00pr's a version before this one left: outside a
-        // case its masstin key goes into the own file, and the file goes when nothing is left)
-        std::fs::write(dir.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "hunt": {"alpha": 0.05}}}"#).unwrap();
-        let rig = Rig::open_file("one-file-sides", &csv);
-        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
-        assert_eq!(crate::timeline_file::get(&c, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));
-        assert_eq!((rig.v.notes.notes[0].text.as_str(), rig.v.story.title.as_str(), rig.v.subnet_defs.len()), ("from before", "old story", 1));
+        let csv = write_csv(&dir, "WS01.masstin.csv", &eight(), "\n");
+        let others = files_of_before(&dir);
+        let before = listed(&dir);
+        a_session_next_to_files_of_before("one-file-sides", &csv, &others);
+        assert_eq!(listed(&dir).len(), before.len() + 1, "{:?}", listed(&dir));
+        let mine: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("WS01.masstin")).unwrap()).unwrap();
+        assert_eq!((mine["story"]["title"].as_str(), mine["notes"].as_array().map(|a| a.len()), mine["views"]["subnets"].as_array().map(|a| a.len())), (Some("made now"), Some(1), Some(0)));
     }
 
     #[test]

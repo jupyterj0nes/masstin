@@ -41,12 +41,14 @@
 //! Two timelines of one folder can ask for the same name: `WS01.csv` and
 //! `WS01.masstin.csv` both give `WS01.masstin`. The object says which
 //! timeline it is of, and `WS01.csv` has the name: `WS01.masstin.csv` then
-//! keeps its part in `WS01.masstin.masstin`.
+//! keeps its part in `WS01.masstin.masstin`, for as long as `WS01.masstin`
+//! is the file of `WS01.csv` (see [`home_of`] and [`home_to_write`]).
 //!
-//! Files of before are taken in, checked and removed (see [`settle`]): a
-//! `BASE.masstin` next to a timeline of a case, a doubled name, or a
-//! per-timeline `NAME.agentc00pr` (a layout tried before: one file of
-//! agentc00pr's for each timeline, with masstin's part under `"masstin"`).
+//! That is the whole of it: no other file is looked at. What a build of
+//! before kept elsewhere (a `.masstin` next to a timeline of a case, a
+//! `NAME.agentc00pr` for each timeline, `NAME.views.json`,
+//! `NAME.story.json`, `NAME.notes.json`) is not read, not moved, not
+//! removed and not said.
 //!
 //! A case the analyst saved by name (`Save as a case…`, `--case`) is none of
 //! this: it is a `.masstin` wherever they chose, written whole through
@@ -70,10 +72,6 @@ pub const TOOL: &str = "masstin";
 pub const E_CORRUPT: &str = "E-VIEW-STATE-CORRUPT";
 /// The file could not be written (a folder without write permission, a full disk).
 pub const E_WRITE: &str = "E-VIEW-STATE-WRITE";
-/// An older file (the doubled name, a file next to a timeline of a case, a
-/// per-timeline file of agentc00pr's, a side file of the window) could not be
-/// taken into the one file: it is left where it is.
-pub const E_ADOPT: &str = "E-VIEW-STATE-ADOPT";
 /// Another program held the file for longer than masstin waits for it.
 pub const E_BUSY: &str = "E-VIEW-STATE-BUSY";
 /// `-a state --part` names a part the file does not hold, or has nowhere to write it.
@@ -88,25 +86,13 @@ pub const E_NOLOCK: &str = "E-VIEW-STATE-NOLOCK";
 /// (another type, a word of an enumeration a later build added). The part is
 /// left as it is and written back as found; the rest is in use.
 pub const E_UNREAD: &str = "E-VIEW-STATE-UNREAD";
-/// `-a state --adopt`: the key a file would go under is already kept for
-/// the timeline. What is kept stays; the file is not taken.
-pub const E_ADOPT_KEPT: &str = "E-VIEW-STATE-ADOPT-KEPT";
-/// `-a state --adopt`: a file with nothing in it to take.
-pub const E_ADOPT_EMPTY: &str = "E-VIEW-STATE-ADOPT-EMPTY";
-/// `-a state --adopt`: a file that is not one masstin keeps things in.
-pub const E_ADOPT_NOT_MINE: &str = "E-VIEW-STATE-ADOPT-NOT-MINE";
-/// `-a state --adopt`: a report of masstin's hunt, a document nothing reads back.
-pub const E_ADOPT_DOCUMENT: &str = "E-VIEW-STATE-ADOPT-DOCUMENT";
-/// What `masstin -a state --adopt` ends with when the file of what is kept
-/// could not be written (0: every file was taken or left for a reason said).
-pub const EXIT_NOT_WRITTEN: i32 = 3;
 
 /// The code of this family a message carries between brackets, if it carries one.
 pub fn code_in(message: &str) -> Option<&'static str> {
     let a = message.find("[E-VIEW-STATE-")?;
     let rest = &message[a + 1..];
     let b = rest.find(']')?;
-    [E_CORRUPT, E_WRITE, E_ADOPT, E_BUSY, E_PART, E_OTHER, E_NOLOCK, E_UNREAD, E_ADOPT_KEPT, E_ADOPT_EMPTY, E_ADOPT_NOT_MINE, E_ADOPT_DOCUMENT].into_iter().find(|c| *c == &rest[..b])
+    [E_CORRUPT, E_WRITE, E_BUSY, E_PART, E_OTHER, E_NOLOCK, E_UNREAD].into_iter().find(|c| *c == &rest[..b])
 }
 
 /// An error with a code of this family in front.
@@ -190,19 +176,12 @@ pub fn path_for(timeline: &str) -> PathBuf {
 }
 
 /// The name with the extension twice: `WS01.masstin.csv` ->
-/// `WS01.masstin.masstin`. It is the name that file had before, still read,
-/// and the one such a timeline keeps when `WS01.masstin` is the file of
-/// `WS01.csv`. None for a timeline whose name gives no such one.
+/// `WS01.masstin.masstin`. The one such a timeline keeps while
+/// `WS01.masstin` is the file of `WS01.csv`, and at no other time. None for
+/// a timeline whose name gives no such one.
 pub fn doubled_path_for(timeline: &str) -> Option<PathBuf> {
     let name = name_of(timeline);
     (base_of(&name).len() != name.len()).then(|| Path::new(timeline).with_file_name(format!("{}.{}", name, EXT)))
-}
-
-/// The file of agentc00pr's that a layout tried before kept next to each
-/// timeline: `WS01.masstin.csv` -> `WS01.masstin.agentc00pr`. Never written
-/// now: read only to take masstin's part out of it.
-pub fn agent_path_for(timeline: &str) -> PathBuf {
-    Path::new(timeline).with_file_name(format!("{}.{}", name_of(timeline), AGENT_EXT))
 }
 
 /// Whether a path is a file of agentc00pr's (by its extension).
@@ -245,38 +224,21 @@ fn timeline_named(object: &Map<String, Value>) -> Option<String> {
 }
 
 /// Whether an object is the one of this timeline: it names it, or names none
-/// (a file written before objects named their timeline).
+/// (a case the analyst saved under that name, which is of no one timeline).
 pub fn is_of(object: &Map<String, Value>, timeline: &str) -> bool {
     timeline_named(object).is_none_or(|n| n == file_name(timeline).to_lowercase())
 }
 
-/// Whether a file of masstin's found next to a timeline of a case is that
-/// timeline's own (what the parsers, the hunt and the window make by
-/// themselves) and so goes into the file of the case: it names the timeline,
-/// or it names no more than one. A case the analyst saved on several
-/// timelines under that name is theirs: it is left where it is.
-fn of_one_timeline(own: &Map<String, Value>, timeline: &str) -> bool {
-    match timeline_named(own) {
-        Some(n) => n == file_name(timeline).to_lowercase(),
-        None => own.get("timelines").and_then(|t| t.as_array()).is_none_or(|t| t.len() <= 1),
-    }
-}
-
-/// masstin's object in a file named by its path: the whole of a `.masstin`,
-/// the `"masstin"` key of a per-timeline `.agentc00pr` of before. None when
-/// the file (or the key) is not there; an error (`E-VIEW-STATE-CORRUPT`)
-/// when it is there and does not read.
+/// masstin's object in a file of its own named by its path: the whole of a
+/// `.masstin`. None when the file is not there; an error
+/// (`E-VIEW-STATE-CORRUPT`) when it is there and does not read. A file of
+/// agentc00pr's is not one of masstin's own: it is not opened, and None.
 pub fn read_object(path: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    if is_agent_file(path) {
+        return Ok(None);
+    }
     let Some(text) = text_of(path)? else { return Ok(None) };
-    let mut whole = parse(&text).ok_or_else(|| not_an_object(path))?;
-    if !is_agent_file(path) {
-        return Ok(Some(whole));
-    }
-    match whole.remove(TOOL) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(m)) => Ok(Some(m)),
-        Some(_) => Err(not_an_object(path)),
-    }
+    parse(&text).map(Some).ok_or_else(|| not_an_object(path))
 }
 
 /// masstin's object at a place, as the file has it: the whole of its own
@@ -434,48 +396,7 @@ pub fn problems_at(home: &Home) -> Vec<String> {
     out
 }
 
-// ---------------------------------------------------------------- files of before, and the place
-
-/// Copies masstin's object from a file of before to its place, reads it
-/// back, and only when it reads the same removes it from where it was: the
-/// file itself, or masstin's key of a per-timeline file of agentc00pr's (the
-/// file too, when nothing else is left in it). A failure leaves both as they
-/// were.
-fn adopt(from: &Path, to: &Home) -> std::io::Result<()> {
-    let Some(old) = read_object(from)? else { return Ok(()) };
-    update_at(to, &|m| *m = old.clone())?;
-    if read_at(to)?.as_ref() != Some(&old) {
-        return Err(coded(E_ADOPT, format!("{} was copied into {} and did not read back the same: both are left as they are", from.display(), to)));
-    }
-    let gone = if is_agent_file(from) { without_key(from) } else { std::fs::remove_file(from) };
-    gone.map_err(|e| coded(E_ADOPT, format!("{} is now in {} and could not be removed: {}", from.display(), to, e)))
-}
-
-/// Takes masstin's key out of a per-timeline file of agentc00pr's; the file
-/// goes too when only its format number is left (the other tools take their
-/// own keys out themselves).
-fn without_key(path: &Path) -> std::io::Result<()> {
-    let Some(text) = text_of(path)? else { return Ok(()) };
-    let mut whole = parse(&text).ok_or_else(|| not_an_object(path))?;
-    whole.remove(TOOL);
-    if whole.keys().all(|k| k == "agentc00pr_file") {
-        return std::fs::remove_file(path);
-    }
-    write_whole(path, &serde_json::to_string_pretty(&Value::Object(whole)).map_err(std::io::Error::other)?)
-}
-
-/// The file of before, next to a timeline of a case, that holds this
-/// timeline's part: masstin's own under the right name or the doubled one,
-/// or a per-timeline file of agentc00pr's. One that does not read, or that
-/// is a case the analyst saved on several timelines, is not it.
-fn old_holding(timeline: &str) -> Option<PathBuf> {
-    let old_agent = agent_path_for(timeline);
-    [Some(path_for(timeline)), doubled_path_for(timeline)]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file() && read_object(p).ok().flatten().is_some_and(|m| is_of(&m, timeline) && of_one_timeline(&m, timeline)))
-        .or_else(|| read_object(&old_agent).ok().flatten().map(|_| old_agent))
-}
+// ---------------------------------------------------------------- the place
 
 /// Where what masstin keeps of a timeline goes, without writing anything:
 /// the file of its case when it is inside one, masstin's own next to it
@@ -492,100 +413,60 @@ pub fn home_of(timeline: &str) -> Home {
     }
 }
 
-/// Put what older versions left into its place, and say where masstin's
-/// part of this timeline is kept (see [`home_of`]):
+/// Moves the object of the timeline `X.masstin.csv` out of `X.masstin`, the
+/// name `X.csv` has, into its doubled name: written there, read back, and
+/// only when it reads the same removed from where it was. A failure leaves
+/// both as they were.
+fn give_way(from: &Path, to: &Path) -> std::io::Result<()> {
+    let Some(theirs) = read_object(from)? else { return Ok(()) };
+    let to = Home::own(to);
+    update_at(&to, &|m| *m = theirs.clone())?;
+    if read_at(&to)?.as_ref() != Some(&theirs) {
+        return Err(coded(E_WRITE, format!("{} was copied into {} and did not read back the same: both are left as they are", from.display(), to)));
+    }
+    std::fs::remove_file(from).map_err(|e| coded(E_WRITE, format!("{} is now in {} and could not be removed: {}", from.display(), to, e)))
+}
+
+/// Where masstin's part of this timeline is written (see [`home_of`]), with
+/// the one thing a writing does that a reading does not: `X.masstin` holds
+/// the part of `X.masstin.csv` and this timeline is `X.csv`, which has the
+/// name. That part moves to `X.masstin.masstin` (written, read back, then
+/// removed from where it was) and `X.masstin` is this timeline's.
 ///
-/// - inside a case, when the file of the case has nothing of masstin's for
-///   this timeline yet: a `BASE.masstin`, a doubled name or a per-timeline
-///   `NAME.agentc00pr` next to the timeline goes into `case.agentc00pr`, is
-///   read back to check it is the same, and only then is removed. Nothing is
-///   left next to the timeline. (A `.masstin` there that names several
-///   timelines and not this one is a case the analyst saved: it stays.)
-/// - outside a case, the own file still has the doubled name
-///   (`X.masstin.masstin`) while `X.masstin` is free: it is written under
-///   the right one, checked, and the doubled one removed. The same for
-///   masstin's part of a per-timeline `NAME.agentc00pr` when there is no own
-///   file.
-/// - `X.masstin` holds the part of `X.masstin.csv` and this timeline is
-///   `X.csv`: that part moves to `X.masstin.masstin` the same way, and
-///   `X.masstin` is this timeline's.
-///
-/// A failure (`E-VIEW-STATE-ADOPT`, or the code of what stopped it) leaves
-/// the files as they were. `E-VIEW-STATE-OTHER` when the name is taken by a
-/// timeline that has no other name to go to.
-pub fn settle(timeline: &str) -> std::io::Result<Home> {
+/// `E-VIEW-STATE-OTHER` when the name is taken by a timeline that has no
+/// other name to go to; `E-VIEW-STATE-CORRUPT` when the file under the name
+/// does not read. Nothing else is looked at.
+pub fn home_to_write(timeline: &str) -> std::io::Result<Home> {
     if let Some(home) = case_home(timeline) {
-        if read_at(&home)?.is_none() {
-            if let Some(from) = old_holding(timeline) {
-                adopt(&from, &home)?;
-            }
-        }
         return Ok(home);
     }
     let own = path_for(timeline);
-    let doubled = doubled_path_for(timeline);
-    let old_agent = agent_path_for(timeline);
-    let there = read_object(&own)?;
-    let from_agent = |to: &Path| -> std::io::Result<()> {
-        if !to.exists() && read_object(&old_agent)?.is_some() {
-            adopt(&old_agent, &Home::own(to))?;
-        }
-        Ok(())
-    };
-    match (doubled, there) {
-        (Some(d), Some(m)) if !is_of(&m, timeline) => {
-            from_agent(&d)?;
-            Ok(Home::own(&d))
-        }
-        (Some(d), None) => {
-            if d.is_file() {
-                adopt(&d, &Home::own(&own))?;
-            } else {
-                from_agent(&own)?;
-            }
-            Ok(Home::own(&own))
-        }
+    match (doubled_path_for(timeline), read_object(&own)?) {
+        (Some(d), Some(m)) if !is_of(&m, timeline) => Ok(Home::own(&d)),
         (None, Some(m)) if !is_of(&m, timeline) => {
             // the timeline that has another name to go to (`X.masstin.csv`) goes to it
             let theirs = Path::new(timeline).with_file_name(format!("{}.{}.csv", name_of(timeline), EXT)).to_string_lossy().to_string();
             let room = doubled_path_for(&theirs).filter(|p| !p.exists());
             match room {
                 Some(to) if timeline_named(&m).as_deref() == Some(file_name(&theirs).to_lowercase().as_str()) => {
-                    adopt(&own, &Home::own(&to))?;
+                    give_way(&own, &to)?;
                     Ok(Home::own(&own))
                 }
                 _ => Err(coded(E_OTHER, format!("{} is the file of another timeline ({}): what masstin keeps of {} is not written there. Rename one of the two timelines", own.display(), timeline_named(&m).unwrap_or_default(), timeline))),
             }
-        }
-        (_, None) => {
-            from_agent(&own)?;
-            Ok(Home::own(&own))
         }
         _ => Ok(Home::own(&own)),
     }
 }
 
 /// The whole of what masstin keeps of a timeline, with the place it was
-/// read from: its home, or a file of before, read where it is. Nothing is
-/// written. An error when the file in use is there and does not read
-/// (`E-VIEW-STATE-CORRUPT`).
+/// read from: its home ([`home_of`]), and no other file. Nothing is
+/// written. None when nothing is kept there, or when the file under the
+/// timeline's name is the one of another timeline. An error when the file
+/// is there and does not read (`E-VIEW-STATE-CORRUPT`).
 pub fn held(timeline: &str) -> std::io::Result<Option<(Home, Map<String, Value>)>> {
-    if let Some(home) = case_home(timeline) {
-        if let Some(m) = read_at(&home)? {
-            return Ok(Some((home, m)));
-        }
-        // nothing in the file of the case yet: what a file of before still holds
-        return Ok(old_holding(timeline).and_then(|p| read_object(&p).ok().flatten().map(|m| (Home::own(&p), m))));
-    }
-    for p in [Some(path_for(timeline)), doubled_path_for(timeline)].into_iter().flatten() {
-        if let Some(m) = read_object(&p)? {
-            if is_of(&m, timeline) {
-                return Ok(Some((Home::own(&p), m)));
-            }
-        }
-    }
-    let old_agent = agent_path_for(timeline);
-    Ok(read_object(&old_agent)?.map(|m| (Home::own(&old_agent), m)))
+    let home = home_of(timeline);
+    Ok(read_at(&home)?.filter(|m| home.in_case() || is_of(m, timeline)).map(|m| (home, m)))
 }
 
 /// The whole of what masstin keeps of a timeline, when it reads (see [`held`]).
@@ -614,11 +495,11 @@ pub fn named_for(timeline: &str, m: &mut Map<String, Value>, was_empty: bool) {
 }
 
 /// Change what masstin keeps of a timeline, leaving the keys the change
-/// does not touch as they are. It goes where [`settle`] says; the own file
+/// does not touch as they are. It goes where [`home_to_write`] says; the own file
 /// is made when it is not there: a case on that one timeline. The object
 /// names its timeline.
 pub fn change(timeline: &str, with: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<Home> {
-    let home = settle(timeline)?;
+    let home = home_to_write(timeline)?;
     update_at(&home, &|m| {
         let was_empty = m.is_empty();
         with(m);
@@ -651,12 +532,7 @@ pub fn describe(timeline: &str) -> Vec<String> {
             out.push(e.to_string());
             return out;
         }
-        Ok(Some((from, m))) => {
-            if from != home {
-                out.push(format!("Read from: {} (a place of before: it moves to the one above, and is removed, the next time masstin writes or the window opens)", from.file.display()));
-            }
-            Some(m)
-        }
+        Ok(Some((_, m))) => Some(m),
         Ok(None) => None,
     };
     match object {
@@ -812,8 +688,6 @@ mod tests {
         let d = |t: &str| doubled_path_for(t).map(|p| p.file_name().unwrap().to_string_lossy().to_string());
         assert_eq!(d("/ev/WS01.masstin.csv").as_deref(), Some("WS01.masstin.masstin"));
         assert_eq!(d("/ev/WS01.csv"), None);
-        let a = |t: &str| agent_path_for(t).file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(a("/ev/WS01.masstin.csv"), "WS01.masstin.agentc00pr", "the per-timeline file of before kept the whole name");
         assert!(is_agent_file(Path::new("/ev/WS01.AgentC00pr")) && !is_agent_file(Path::new("/ev/WS01.masstin")));
         assert_eq!((CASE_FILE, CASE_MARK, CASE_FORMAT), ("case.agentc00pr", "case.json", 2));
     }
@@ -901,150 +775,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn what_was_left_next_to_a_timeline_of_a_case_goes_into_the_file_of_the_case() {
-        // a BASE.masstin
-        let (case, host) = case_folder("adopt_own");
-        let tl = s(&host.join("WS01.csv"));
-        std::fs::write(&tl, "x\n").unwrap();
-        let own = host.join("WS01.masstin");
-        std::fs::write(&own, r#"{"masstin_case": 1, "timelines": ["/ev/WS01.csv"], "hunt": {"alpha": 0.01}, "theirs": [1]}"#).unwrap();
-        let before = on_disk(&own);
-        // reading does not move anything, and says where it read
-        assert_eq!(get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.01));
-        assert!(own.is_file() && !case.join(CASE_FILE).exists());
-        assert!(describe(&tl).iter().any(|l| l.starts_with("Read from: ") && l.contains("WS01.masstin")), "{:?}", describe(&tl));
-        // the next writing (or the window opening) does
-        let home = settle(&tl).unwrap();
-        assert_eq!(home, Home { file: case.join(CASE_FILE), slot: Some("processed/WS01/masstin/WS01.csv".into()) });
-        assert_eq!(names(&host), ["WS01.csv"], "the own file is removed once its content is in the file of the case");
-        assert_eq!(on_disk(&case.join(CASE_FILE))["timelines"]["processed/WS01/masstin/WS01.csv"]["masstin"], before);
-        // an object already there is not replaced by an own file that turns up later
-        std::fs::write(&own, r#"{"masstin_case": 1, "hunt": {"alpha": 0.5}}"#).unwrap();
-        settle(&tl).unwrap();
-        assert!(own.is_file(), "left alone: the object in the file of the case is the one in use");
-        assert_eq!(get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.01));
-        let _ = std::fs::remove_dir_all(&case);
-
-        // a doubled name
-        let (case, host) = case_folder("adopt_doubled");
-        let tl = s(&host.join("WS01.masstin.csv"));
-        std::fs::write(host.join("WS01.masstin.masstin"), r#"{"masstin_case": 1, "hunt": {"alpha": 0.02}}"#).unwrap();
-        set(&tl, "ingests", json!([{"action": "parse"}])).unwrap();
-        assert_eq!(names(&host), Vec::<String>::new());
-        let mine = on_disk(&case.join(CASE_FILE))["timelines"]["processed/WS01/masstin/WS01.masstin.csv"]["masstin"].clone();
-        assert_eq!((mine["hunt"]["alpha"].as_f64(), mine["ingests"][0]["action"].as_str()), (Some(0.02), Some("parse")));
-        let _ = std::fs::remove_dir_all(&case);
-
-        // a per-timeline NAME.agentc00pr with nothing but masstin's key and its mark: the file goes
-        let (case, host) = case_folder("adopt_agent");
-        let tl = s(&host.join("WS01.csv"));
-        let agent = host.join("WS01.agentc00pr");
-        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "notes": [{"text": "pivot box"}]}}"#).unwrap();
-        assert_eq!(get(&tl, "notes").unwrap()[0]["text"], "pivot box");
-        settle(&tl).unwrap();
-        assert_eq!(names(&host), Vec::<String>::new());
-        assert_eq!(get(&tl, "notes").unwrap()[0]["text"], "pivot box");
-        // with another tool's key in it: only masstin's key is taken out
-        let tl2 = s(&host.join("SRV01.csv"));
-        let agent2 = host.join("SRV01.agentc00pr");
-        std::fs::write(&agent2, r#"{"agentc00pr_file": 1, "caarea": {"procs": 9}, "masstin": {"hunt": {"alpha": 0.05}}, "zz": null}"#).unwrap();
-        settle(&tl2).unwrap();
-        assert_eq!(on_disk(&agent2), json!({"agentc00pr_file": 1, "caarea": {"procs": 9}, "zz": null}), "the others take their own keys out themselves");
-        assert_eq!(names(&host), ["SRV01.agentc00pr"]);
-        assert_eq!(get(&tl2, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));
-        let whole = on_disk(&case.join(CASE_FILE));
-        assert_eq!(whole["timelines"].as_object().unwrap().len(), 2);
-        let _ = std::fs::remove_dir_all(&case);
+    /// Every file a build of before kept things in, next to a timeline, with something in each.
+    fn files_of_before(dir: &Path, name: &str, base: &str) -> Vec<(PathBuf, String)> {
+        let files = [
+            (format!("{name}.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "hunt": {"alpha": 0.9}}}"#),
+            (format!("{base}.views.json"), r#"{"views": [], "merges": [["10.0.0.5", "SRV01"]]}"#),
+            (format!("{base}.story.json"), r#"{"title": "of before"}"#),
+            (format!("{base}.notes.json"), r#"{"notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "of before"}]}"#),
+            (format!("{name}.views.json"), "not json"),
+        ];
+        files
+            .into_iter()
+            .map(|(n, text)| {
+                std::fs::write(dir.join(&n), text).unwrap();
+                (dir.join(n), text.to_string())
+            })
+            .collect()
     }
 
     #[test]
-    fn a_case_the_analyst_saved_on_several_timelines_is_not_taken_into_the_file_of_the_case() {
-        let (case, host) = case_folder("adopt_named");
-        let tl = s(&host.join("WS01.csv"));
-        let own = host.join("WS01.masstin");
-        std::fs::write(&own, r#"{"masstin_case": 1, "timelines": ["/ev/WS01.csv", "/ev/SRV01.csv"], "notes": []}"#).unwrap();
-        assert_eq!(settle(&tl).unwrap().file, case.join(CASE_FILE));
-        assert!(own.is_file(), "the analyst's case stays theirs");
-        assert!(read_all(&tl).is_none());
-        assert!(!case.join(CASE_FILE).exists(), "and no file is made to hold nothing");
-        // the window's own file on several timelines names its timeline: that one is taken
-        std::fs::write(&own, r#"{"masstin_case": 1, "timeline": "WS01.csv", "timelines": ["/ev/WS01.csv", "/ev/SRV01.csv"], "notes": [{"text": "kept"}]}"#).unwrap();
-        settle(&tl).unwrap();
-        assert_eq!(names(&host), Vec::<String>::new());
-        assert_eq!(get(&tl, "notes").unwrap()[0]["text"], "kept");
-        // and an own file that does not read stays, and stops nothing
-        std::fs::write(&own, "not json").unwrap();
-        assert!(set(&tl, "hunt", json!({"alpha": 0.05})).is_ok());
-        assert_eq!(std::fs::read_to_string(&own).unwrap(), "not json");
-        let _ = std::fs::remove_dir_all(&case);
-    }
-
-    #[test]
-    fn outside_a_case_a_per_timeline_file_of_agentc00pr_is_read_and_taken_into_the_own_file() {
-        let dir = folder("old_agent");
+    fn no_other_file_is_looked_at() {
+        // outside a case: the doubled name while BASE.masstin is free, a per-timeline file
+        // of agentc00pr's, the three side files (one of them not even JSON)
+        let dir = folder("only_one");
         let tl = s(&dir.join("WS01.masstin.csv"));
         std::fs::write(&tl, "x\n").unwrap();
-        let agent = dir.join("WS01.masstin.agentc00pr");
-        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/one"}, "masstin": {"masstin_case": 1, "hunt": {"alpha": 0.05}, "theirs": 4}}"#).unwrap();
-        // read where it is
-        assert_eq!(get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));
+        let mut others = files_of_before(&dir, "WS01.masstin", "WS01");
+        others.push((dir.join("WS01.masstin.masstin"), r#"{"masstin_case": 1, "hunt": {"alpha": 0.9}}"#.to_string()));
+        std::fs::write(&others.last().unwrap().0, &others.last().unwrap().1).unwrap();
+        let listed = names(&dir);
+        assert_eq!(home_of(&tl), Home::own(&dir.join("WS01.masstin")));
+        assert!(read_all(&tl).is_none() && get(&tl, "hunt").is_none() && held(&tl).unwrap().is_none());
         let said = describe(&tl);
-        assert!(said[0].contains("WS01.masstin (") && said[1].starts_with("Read from: ") && said[1].contains("WS01.masstin.agentc00pr"), "{:?}", said);
-        assert_eq!(names(&dir), ["WS01.masstin.agentc00pr", "WS01.masstin.csv"]);
-        // written: into BASE.masstin, with everything it had; the key leaves the old file
+        assert!(said.len() == 2 && said[1].starts_with("Nothing is kept yet"), "{:?}", said);
+        assert!(part(&tl, "hunt").unwrap_err().to_string().starts_with("[E-VIEW-STATE-PART] "));
+        assert_eq!(names(&dir), listed, "reading made nothing and removed nothing");
+        // a writing goes to BASE.masstin, with nothing of theirs in it
         assert_eq!(set(&tl, "ingests", json!([{"action": "parse"}])).unwrap(), dir.join("WS01.masstin"));
-        assert_eq!(names(&dir), ["WS01.masstin", "WS01.masstin.agentc00pr", "WS01.masstin.csv"]);
-        assert_eq!(on_disk(&agent), json!({"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/one"}}));
         let now = on_disk(&dir.join("WS01.masstin"));
-        assert_eq!((now["hunt"]["alpha"].as_f64(), now["theirs"].as_u64(), now["ingests"][0]["action"].as_str()), (Some(0.05), Some(4), Some("parse")));
-        // masstin never writes a per-timeline file of agentc00pr's
+        assert_eq!(now.as_object().unwrap().keys().map(|k| k.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), ["ingests", "masstin_case", "timeline", "timelines"]);
+        let said = describe(&tl).join("\n");
+        assert!(!said.contains("WS01.masstin.masstin") && !said.contains(".agentc00pr") && !said.contains("s.json") && !said.contains("y.json"), "{said}");
+        for (p, text) in &others {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), text, "{} is as it was", p.display());
+        }
+        assert_eq!(names(&dir).len(), listed.len() + 1, "the one file, and no other made");
+        // masstin never writes a file of agentc00pr's whole, and does not open one as its own
+        let agent = dir.join("WS01.masstin.agentc00pr");
+        assert!(read_object(&agent).unwrap().is_none());
         let e = update_object(&agent, &|m| {
             m.insert("hunt".into(), Value::Null);
         })
         .unwrap_err();
         assert!(e.to_string().starts_with("[E-VIEW-STATE-WRITE] "), "{e}");
-        // with nothing else in it, the old file goes
-        let dir2 = folder("old_agent_alone");
-        let tl2 = s(&dir2.join("WS01.csv"));
-        std::fs::write(dir2.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"hunt": {"alpha": 0.05}}}"#).unwrap();
-        settle(&tl2).unwrap();
-        assert_eq!(names(&dir2), ["WS01.masstin"]);
-        // an own file already there is the one in use: the old key stays where it is
-        let dir3 = folder("old_agent_both");
-        let tl3 = s(&dir3.join("WS01.csv"));
-        std::fs::write(dir3.join("WS01.masstin"), r#"{"hunt": {"alpha": 0.01}}"#).unwrap();
-        std::fs::write(dir3.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"hunt": {"alpha": 0.9}}}"#).unwrap();
-        settle(&tl3).unwrap();
-        assert_eq!(get(&tl3, "hunt").unwrap()["alpha"].as_f64(), Some(0.01));
-        assert_eq!(names(&dir3), ["WS01.agentc00pr", "WS01.masstin"]);
-        for d in [dir, dir2, dir3] {
-            let _ = std::fs::remove_dir_all(&d);
-        }
-    }
 
-    #[test]
-    fn the_doubled_name_is_read_and_put_right_on_the_next_writing() {
-        let dir = folder("doubled");
-        let tl = s(&dir.join("WS01.masstin.csv"));
-        let doubled = dir.join("WS01.masstin.masstin");
-        std::fs::write(&doubled, r#"{"masstin_case": 1, "hunt": {"alpha": 0.02}, "theirs": [1]}"#).unwrap();
-        // read where it is
-        assert_eq!(get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.02));
-        assert!(doubled.is_file());
-        assert!(describe(&tl)[1].contains("a place of before"), "{:?}", describe(&tl));
-        // written: under the right name, with everything it had
-        let home = set(&tl, "ingests", json!([{"action": "parse"}])).unwrap();
-        assert_eq!(home, dir.join("WS01.masstin"));
-        assert_eq!(names(&dir), ["WS01.masstin"]);
-        let now = on_disk(&home);
-        assert_eq!((now["hunt"]["alpha"].as_f64(), now["theirs"][0].as_u64(), now["ingests"][0]["action"].as_str()), (Some(0.02), Some(1), Some("parse")));
-        // with both there, the right name is the one in use and the doubled one is left
-        std::fs::write(&doubled, r#"{"hunt": {"alpha": 0.9}}"#).unwrap();
-        assert_eq!(settle(&tl).unwrap().file, home);
-        assert_eq!(get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.02));
-        assert!(doubled.is_file());
+        // inside a case: the same, and a BASE.masstin next to the timeline too
+        let (case, host) = case_folder("only_one_case");
+        let tl = s(&host.join("WS01.masstin.csv"));
+        std::fs::write(&tl, "x\n").unwrap();
+        let mut others = files_of_before(&host, "WS01.masstin", "WS01");
+        for (n, text) in [("WS01.masstin", r#"{"masstin_case": 1, "timeline": "WS01.masstin.csv", "hunt": {"alpha": 0.9}}"#), ("WS01.masstin.masstin", "not json")] {
+            std::fs::write(host.join(n), text).unwrap();
+            others.push((host.join(n), text.to_string()));
+        }
+        let listed = names(&host);
+        assert!(read_all(&tl).is_none() && held(&tl).unwrap().is_none());
+        let said = describe(&tl);
+        assert!(said.len() == 2 && said[0].contains(CASE_FILE) && said[1].starts_with("Nothing is kept yet"), "{:?}", said);
+        assert!(!case.join(CASE_FILE).exists());
+        assert_eq!(set(&tl, "hunt", json!({"alpha": 0.05})).unwrap(), case.join(CASE_FILE));
+        let mine = on_disk(&case.join(CASE_FILE))["timelines"]["processed/WS01/masstin/WS01.masstin.csv"]["masstin"].clone();
+        assert_eq!(mine.as_object().unwrap().keys().map(|k| k.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), ["hunt", "masstin_case", "timeline", "timelines"]);
+        assert_eq!(mine["hunt"]["alpha"].as_f64(), Some(0.05));
+        for (p, text) in &others {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), text, "{} is as it was", p.display());
+        }
+        assert_eq!(names(&host), listed, "nothing made and nothing removed next to the timeline");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&case);
     }
 
     #[test]
@@ -1098,7 +906,7 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_read_is_left_alone() {
-        for (name, body) in [("WS01.masstin", "{\"hunt\": "), ("WS01.masstin", "[1, 2]"), ("WS01.agentc00pr", "{\"masstin\": {\"hunt\""), ("WS01.agentc00pr", "{\"masstin\": 7}")] {
+        for (name, body) in [("WS01.masstin", "{\"hunt\": "), ("WS01.masstin", "[1, 2]")] {
             let dir = folder("corrupt");
             let tl = s(&dir.join("WS01.csv"));
             let file = dir.join(name);

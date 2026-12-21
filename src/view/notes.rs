@@ -3,7 +3,7 @@
 //! ones that have no row to live in. Kept under `notes` in the one file of
 //! the timeline or in the case (see `case`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,15 +47,6 @@ pub struct Notes {
 }
 
 impl Notes {
-    /// `timeline.csv` -> `timeline.notes.json`: where older versions kept
-    /// the notes of a timeline without a masstin file. Read once and taken
-    /// into the one file (`case::of_timeline`); never written now.
-    pub fn path_for(first_csv: &str) -> PathBuf {
-        let p = Path::new(first_csv);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
-        p.with_file_name(format!("{}.notes.json", stem))
-    }
-
     pub fn add(&mut self, target: NoteTarget, text: &str) {
         self.notes.push(Note { when: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(), target, text: text.trim().to_string() });
     }
@@ -72,7 +63,6 @@ mod tests {
 
     #[test]
     fn notes_round_trip_as_json() {
-        assert!(Notes::path_for("/ev/case.csv").ends_with("case.notes.json"));
         let mut n = Notes::default();
         n.add(NoteTarget::Host("SRV01".into()), "  pivot box  ");
         n.add(NoteTarget::Free, "first look");

@@ -22,11 +22,9 @@
 //! Whoever writes the object changes its own keys and leaves every other
 //! as it is on disk, the ones this version does not know too.
 //!
-//! Older versions kept three files next to the timeline when it had no
-//! masstin file (`<timeline>.views.json`, `.story.json`, `.notes.json`).
-//! They are read once, written into the one file, read back to check, and
-//! removed (`of_timeline`). `-a state --adopt` takes the same files from
-//! any folder, as a copy (`super::adopt`); both read them with [`read_side`].
+//! No other file is looked at: what a build of before kept next to the
+//! timeline (`<timeline>.views.json`, `.story.json`, `.notes.json`) is not
+//! read, not moved, not removed and not said.
 //!
 //! The object is read key by key, and inside a key part by part
 //! (`crate::tolerant`): a value of another type, or a word of an
@@ -41,7 +39,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::notes::{Note, Notes};
+use super::notes::Note;
 use super::present::{Look, Recording, StepOverride, Story, Stretch};
 use super::views::{SavedView, ViewsFile};
 use crate::tolerant::{self, Unread};
@@ -92,6 +90,7 @@ struct Part {
 
 impl Aside {
     /// The parts that did not read, as `key.path` (`story.timing`, `notes[3]`).
+    #[cfg(test)]
     pub fn unread(&self) -> Vec<String> {
         self.parts.iter().flat_map(|(k, p)| p.unread.iter().map(move |u| tolerant::named(k, &u.path))).collect()
     }
@@ -163,8 +162,7 @@ pub fn is_case(path: &str) -> bool {
 }
 
 impl CaseFile {
-    /// The case in the file at `path`: a `.masstin` (or masstin's key of a
-    /// per-timeline `.agentc00pr` an older version left).
+    /// The case in the file at `path`: a `.masstin`.
     pub fn load(path: &Path) -> Result<CaseFile, String> {
         match crate::timeline_file::read_object(path) {
             Ok(Some(m)) => Ok(CaseFile::read(&m, &path.display().to_string())),
@@ -248,7 +246,9 @@ impl CaseFile {
     /// Write the case into the place of a timeline (`timeline_file::Home`:
     /// its own file, or its key in the file of its agentc00pr case), now,
     /// and say how it went. The object names its timeline. See [`save`](Self::save)
-    /// for what is changed and what is left.
+    /// for what is changed and what is left. The window does not wait on
+    /// the disk (`save_later`): this is how the tests write and look at once.
+    #[cfg(test)]
     pub fn save_at(&self, home: &crate::timeline_file::Home, timeline: &str) -> std::io::Result<()> {
         let mine = self.keys()?;
         crate::timeline_file::update_at(home, &|disk| {
@@ -275,15 +275,6 @@ impl CaseFile {
             }
         });
         Ok(())
-    }
-
-    /// The case at the place of a timeline.
-    pub fn load_at(home: &crate::timeline_file::Home) -> Result<CaseFile, String> {
-        match crate::timeline_file::read_at(home) {
-            Ok(Some(m)) => Ok(CaseFile::read(&m, &home.to_string())),
-            Ok(None) => Err(format!("cannot read the case {}: it is not there", home)),
-            Err(e) => Err(format!("cannot read the case {}: {}", home, e)),
-        }
     }
 
     /// A new case on these timelines, starting from what is already kept of
@@ -337,80 +328,6 @@ pub struct Own {
     pub frozen: Option<String>,
 }
 
-/// What a side file of an older version holds.
-pub enum SideRead {
-    /// what goes under its key (for the notes, the list), as the file has
-    /// it, and the parts of it this masstin does not read
-    Holds(Value, Vec<Unread>),
-    /// nothing: no bytes, blanks, an object with nothing set
-    Empty,
-    /// it is not what its name says, with why (a text that follows the
-    /// file's name: "is not JSON (…)")
-    Not(String),
-}
-
-/// One of the side files older versions kept (`key`: `views`, `story` or
-/// `notes`), read and checked by its content: it is text, JSON, an object,
-/// it has keys of what masstin kept under that name, and at least one of
-/// them reads. Nothing is written.
-pub fn read_side(key: &str, path: &Path) -> SideRead {
-    let what = match key {
-        "views" => "views",
-        "story" => "story",
-        _ => "notes",
-    };
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) => return SideRead::Not(format!("cannot be read ({e})")),
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else { return SideRead::Not(format!("is not text (UTF-8), so it is not the {what} masstin kept there")) };
-    let text = text.trim_start_matches('\u{feff}');
-    if text.trim().is_empty() {
-        return SideRead::Empty;
-    }
-    let root = match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(root)) => root,
-        Ok(_) => return SideRead::Not(format!("is JSON but not an object, so it does not read as the {what} masstin kept there")),
-        Err(e) => return SideRead::Not(format!("is not JSON ({e}): cut short, or edited by hand; it does not read as the {what} masstin kept there")),
-    };
-    if root.is_empty() {
-        return SideRead::Empty;
-    }
-    let known: Vec<String> = match key {
-        "views" => ["views", "last_style", "merges", "subnets"].iter().map(|k| k.to_string()).collect(),
-        "story" => serde_json::to_value(Story::default()).ok().and_then(|v| v.as_object().map(|o| o.keys().cloned().collect())).unwrap_or_default(),
-        _ => vec!["notes".to_string()],
-    };
-    let present: Vec<&String> = root.keys().filter(|k| known.contains(*k)).collect();
-    if present.is_empty() {
-        return SideRead::Not(format!("does not read as the {what} masstin kept there: it has none of its keys ({}{})", known.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if known.len() > 4 { ", …" } else { "" }));
-    }
-    let value = if key == "notes" { root["notes"].clone() } else { Value::Object(root.clone()) };
-    let (unread, unset) = match key {
-        "views" => {
-            let none = |k: &str| root.get(k).is_none_or(|v| v.is_null() || v.as_array().is_some_and(|a| a.is_empty()));
-            (read_views(&value).1, ["views", "last_style", "merges", "subnets"].iter().all(|k| none(k)))
-        }
-        "story" => {
-            let (story, unread) = read_story(&value);
-            let unset = unread.is_empty() && present.len() == root.len() && story == Story::default();
-            (unread, unset)
-        }
-        _ => (read_notes(&value).1, value.as_array().is_some_and(|a| a.is_empty())),
-    };
-    // a key does not read: set aside whole, or a list every item of which was
-    let dead = |k: &str, v: &Value| unread.iter().any(|u| u.path == k) || v.as_array().is_some_and(|a| !a.is_empty() && (0..a.len()).all(|i| unread.iter().any(|u| u.path == tolerant::item(k, i))));
-    let none_reads = unread.iter().any(|u| u.path.is_empty()) || if key == "notes" { dead("", &value) } else { present.iter().all(|k| dead(k, &root[k.as_str()])) };
-    if none_reads {
-        let first = unread.first().map(|u| format!(" (`{}`: {})", tolerant::named(key, &u.path), u.why)).unwrap_or_default();
-        return SideRead::Not(format!("does not read as the {what} masstin kept there{first}"));
-    }
-    if unset {
-        return SideRead::Empty;
-    }
-    SideRead::Holds(value, unread)
-}
-
 /// The parts of what the window keeps of a timeline that this masstin does
 /// not read, each a line with `E-VIEW-STATE-UNREAD`; empty when all read.
 /// Nothing is written. For `-a state`, which says what the window says.
@@ -421,28 +338,18 @@ pub fn unread_of(timeline: &str) -> Vec<String> {
     }
 }
 
-/// The side files older versions kept next to a timeline: the key each is
-/// in the one file, and its path.
-pub fn side_files(first: &str) -> [(&'static str, PathBuf); 3] {
-    [("views", ViewsFile::path_for(first)), ("story", Story::path_for(first)), ("notes", Notes::path_for(first))]
-}
-
 /// The file of the first of these timelines, the one place the window
 /// keeps things in when no case was named: where it is, and what it holds.
 /// None only when no timeline is given.
 ///
-/// What older versions left is put in its place on the way (see
-/// `timeline_file::settle` for the file itself). The three side files
-/// (`.views.json`, `.story.json`, `.notes.json`), each for a key the one
-/// file does not have yet: read, written into the one file, read back to
-/// check they are the same, and only then removed. One that does not read
-/// is left where it is and not used (`E-VIEW-STATE-ADOPT`). Nothing is
-/// written when there is nothing to take.
+/// That place is read and no other file (see `timeline_file`). Nothing is
+/// written, but for the one move `timeline_file::home_to_write` makes when
+/// two timelines of a folder ask for the same name.
 pub fn of_timeline(timelines: &[String]) -> Option<Own> {
     use crate::timeline_file as tf;
     let first = timelines.first()?;
     let mut said = Vec::new();
-    let home = tf::settle(first).unwrap_or_else(|e| {
+    let home = tf::home_to_write(first).unwrap_or_else(|e| {
         said.push(e.to_string());
         tf::home_of(first)
     });
@@ -454,8 +361,7 @@ pub fn of_timeline(timelines: &[String]) -> Option<Own> {
             None
         }
         Ok(Some(m)) => Some(m),
-        // nothing there: what an older place still holds, when it could not be moved
-        Ok(None) => tf::read_all(first),
+        Ok(None) => None,
         Err(e) => {
             frozen = Some(e.to_string());
             None
@@ -471,40 +377,8 @@ pub fn of_timeline(timelines: &[String]) -> Option<Own> {
     if case.timelines.is_empty() {
         case.timelines = timelines.iter().map(|t| absolute(t)).collect();
     }
-    // the side files of older versions, for the keys the one file has not
-    let has = |k: &str| raw.as_ref().is_some_and(|m| m.contains_key(k));
-    let mut taken: Vec<(&str, PathBuf)> = Vec::new();
-    for (key, side) in side_files(first) {
-        if has(key) || !side.is_file() {
-            continue;
-        }
-        match read_side(key, &side) {
-            SideRead::Not(why) => said.push(format!("[{}] {} {}: it is left where it is and not used", tf::E_ADOPT, side.display(), why)),
-            SideRead::Empty => taken.push((key, side)),
-            SideRead::Holds(value, _) => {
-                let before = case.aside.said.len();
-                case.take(key, &value, &side.display().to_string());
-                said.extend(case.aside.said[before..].iter().cloned());
-                taken.push((key, side));
-            }
-        }
-    }
     if let Some(why) = &frozen {
         said.push(why.clone());
-    } else if !taken.is_empty() {
-        let part = |c: &CaseFile, key: &str| serde_json::to_value(c).ok().and_then(|v| v.get(key).cloned());
-        match case.save_at(&home, first).map_err(|e| e.to_string()).and_then(|()| CaseFile::load_at(&home)) {
-            Ok(back) => {
-                for (key, side) in &taken {
-                    if part(&back, key) != part(&case, key) {
-                        said.push(format!("[{}] {} was written into {} and did not read back the same: it is left where it is", tf::E_ADOPT, side.display(), home));
-                    } else if let Err(e) = std::fs::remove_file(side) {
-                        said.push(format!("[{}] {} is now in {} and could not be removed: {}", tf::E_ADOPT, side.display(), home, e));
-                    }
-                }
-            }
-            Err(e) => said.push(format!("{} (the views, story and notes next to the timeline are used from where they are)", e)),
-        }
     }
     Some(Own { home, case, said, frozen })
 }
@@ -548,7 +422,7 @@ pub fn suggested_name(first_csv: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::notes::NoteTarget;
+    use crate::view::notes::{NoteTarget, Notes};
 
     #[test]
     fn a_case_keeps_everything_and_finds_moved_timelines() {
@@ -613,19 +487,16 @@ mod tests {
         assert!(own.said.is_empty() && own.frozen.is_none() && own.case.notes.is_empty());
         assert_eq!(own.case.timelines, vec![absolute(&csv)]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the timeline");
-        // views kept next to the timeline by an older version, then a hunt writes the masstin file
-        let mut vf = ViewsFile::default();
-        vf.merges.push(("10.0.0.5".into(), "SRV01".into()));
-        std::fs::write(ViewsFile::path_for(&csv), serde_json::to_string_pretty(&vf).unwrap()).unwrap();
+        // a hunt writes the masstin file
         crate::timeline_file::set(&csv, "hunt", serde_json::json!({"masstin_hunt": 1, "alpha": 0.05})).unwrap();
         let own = of_timeline(&[csv.clone()]).unwrap();
         let (path, mut c) = (own.home.file, own.case);
         assert_eq!(path, dir.join("timeline.masstin"));
         assert!(own.said.is_empty(), "{:?}", own.said);
-        assert_eq!(c.views.merges, vec![("10.0.0.5".to_string(), "SRV01".to_string())], "what was next to the timeline is taken");
-        assert!(!ViewsFile::path_for(&csv).exists(), "and the side file is gone once the one file holds it");
+        assert!(c.views.merges.is_empty());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the timeline and its one file");
         // saved as the case: the hunt stays, and the file is the one read
+        c.views.merges.push(("10.0.0.5".into(), "SRV01".into()));
         c.views.merges.push(("10.0.0.6".into(), "SRV02".into()));
         c.save(&path).unwrap();
         let back = of_timeline(&[csv.clone()]).unwrap().case;
@@ -656,35 +527,6 @@ mod tests {
         v
     }
 
-    /// The three side files an older version left, with something in each.
-    fn old_side_files(csv: &str) {
-        let mut vf = ViewsFile::default();
-        vf.merges.push(("10.0.0.5".into(), "SRV01".into()));
-        vf.subnets.push(("10.0.0.0/24".into(), "servers".into()));
-        std::fs::write(ViewsFile::path_for(csv), serde_json::to_string_pretty(&vf).unwrap()).unwrap();
-        let story = Story { title: "the intrusion".into(), ..Default::default() };
-        std::fs::write(Story::path_for(csv), serde_json::to_string_pretty(&story).unwrap()).unwrap();
-        let mut n = Notes::default();
-        n.add(NoteTarget::Host("SRV01".into()), "pivot box");
-        std::fs::write(Notes::path_for(csv), serde_json::to_string_pretty(&n).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn the_side_files_of_older_versions_go_into_the_one_file_and_away() {
-        let (dir, csv) = folder("sides");
-        old_side_files(&csv);
-        assert_eq!(listed(&dir), ["WS01.csv", "WS01.notes.json", "WS01.story.json", "WS01.views.json"]);
-        let own = of_timeline(&[csv.clone()]).unwrap();
-        assert!(own.said.is_empty(), "{:?}", own.said);
-        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"], "one file where there were three");
-        assert_eq!((own.case.views.merges.len(), own.case.views.subnets.len(), own.case.story.title.as_str(), own.case.notes.len()), (1, 1, "the intrusion", 1));
-        // and it reads back the same the next time
-        let again = of_timeline(&[csv.clone()]).unwrap();
-        assert_eq!(serde_json::to_value(&again.case).unwrap(), serde_json::to_value(&own.case).unwrap());
-        assert_eq!(again.case.notes[0].text, "pivot box");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A case of agentc00pr with a timeline where a tool writes it:
     /// `(case, case/processed/WS01/masstin, the CSV)`.
     fn case_folder(name: &str) -> (PathBuf, PathBuf, String) {
@@ -700,87 +542,73 @@ mod tests {
 
     const SLOT: &str = "processed/WS01/masstin/WS01.csv";
 
-    #[test]
-    fn inside_a_case_the_side_files_go_into_the_file_of_the_case_and_nothing_stays_next_to_the_timeline() {
-        let (case, host, csv) = case_folder("sides-in-case");
-        old_side_files(&csv);
-        let file = case.join("case.agentc00pr");
-        std::fs::write(&file, r#"{"agentc00pr_file": 2, "timelines": {"processed/WS01/masstin/WS01.csv": {"caarea": {"k": 1}}}}"#).unwrap();
-        let own = of_timeline(&[csv.clone()]).unwrap();
-        assert!(own.said.is_empty(), "{:?}", own.said);
-        assert_eq!(own.home, crate::timeline_file::Home { file: file.clone(), slot: Some(SLOT.to_string()) });
-        assert_eq!(listed(&host), ["WS01.csv"], "no .masstin, no side file: the timeline alone");
-        assert_eq!(listed(&case), ["case.agentc00pr", "case.json", "processed"]);
-        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(whole["timelines"][SLOT]["caarea"]["k"], 1);
-        assert_eq!(whole["timelines"][SLOT]["masstin"]["story"]["title"], "the intrusion");
-        assert_eq!(whole["timelines"][SLOT]["masstin"]["notes"][0]["text"], "pivot box");
-        assert_eq!(whole["timelines"][SLOT]["masstin"]["timeline"], "WS01.csv");
-        assert_eq!(CaseFile::load_at(&own.home).unwrap().views.merges.len(), 1);
-        // the same with a `.masstin` and a per-timeline file of agentc00pr's of before next to it
-        let (case, host, csv) = case_folder("olds-in-case");
-        std::fs::write(Story::path_for(&csv), serde_json::to_string_pretty(&Story { title: "the intrusion".into(), ..Default::default() }).unwrap()).unwrap();
-        std::fs::write(host.join("WS01.masstin"), r#"{"masstin_case": 1, "hunt": {"alpha": 0.05}, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "kept"}]}"#).unwrap();
-        let own = of_timeline(&[csv.clone()]).unwrap();
-        assert!(own.said.is_empty(), "{:?}", own.said);
-        assert_eq!(listed(&host), ["WS01.csv"]);
-        assert_eq!((own.case.notes[0].text.as_str(), own.case.story.title.as_str()), ("kept", "the intrusion"));
-        assert_eq!(crate::timeline_file::get(&csv, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));
-        let _ = std::fs::remove_dir_all(&case);
+    /// What a build of before kept next to a timeline, with something in each:
+    /// the three side files, a per-timeline file of agentc00pr's.
+    fn files_of_before(dir: &Path) -> Vec<(PathBuf, String)> {
+        let files = [
+            ("WS01.views.json", r#"{"views": [], "merges": [["10.0.0.5", "SRV01"]], "subnets": [["10.0.0.0/24", "servers"]]}"#),
+            ("WS01.story.json", r#"{"title": "of before"}"#),
+            ("WS01.notes.json", "{\"notes\": [{\"when\": "),
+            ("WS01.agentc00pr", r#"{"agentc00pr_file": 1, "masstin": {"masstin_case": 1, "story": {"title": "of before"}}}"#),
+        ];
+        files
+            .into_iter()
+            .map(|(n, text)| {
+                std::fs::write(dir.join(n), text).unwrap();
+                (dir.join(n), text.to_string())
+            })
+            .collect()
     }
 
     #[test]
-    fn a_side_file_is_only_taken_for_a_key_the_one_file_has_not() {
-        let (dir, csv) = folder("sides-some");
-        old_side_files(&csv);
-        // the one file already has notes of its own (and no views, no story)
-        std::fs::write(dir.join("WS01.masstin"), r#"{"masstin_case": 1, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "kept"}]}"#).unwrap();
+    fn the_files_of_a_build_of_before_are_not_looked_at() {
+        // outside a case
+        let (dir, csv) = folder("sides");
+        let others = files_of_before(&dir);
+        let before = listed(&dir);
         let own = of_timeline(&[csv.clone()]).unwrap();
-        assert!(own.said.is_empty(), "{:?}", own.said);
-        assert_eq!(own.case.notes.len(), 1);
-        assert_eq!(own.case.notes[0].text, "kept", "the one file's notes are the ones in use");
-        assert_eq!(own.case.story.title, "the intrusion");
-        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin", "WS01.notes.json"], "the notes file was not taken, so it is not removed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_side_file_that_does_not_read_is_left_where_it_is() {
-        let (dir, csv) = folder("sides-bad");
-        old_side_files(&csv);
-        std::fs::write(ViewsFile::path_for(&csv), "{\"views\": [{\"name\": \"my filter\", ").unwrap();
-        let own = of_timeline(&[csv.clone()]).unwrap();
-        assert_eq!(own.said.len(), 1, "{:?}", own.said);
-        assert!(own.said[0].starts_with("[E-VIEW-STATE-ADOPT] ") && own.said[0].contains("WS01.views.json"), "{:?}", own.said);
-        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin", "WS01.views.json"], "kept as it is, and no copy of it made");
-        assert_eq!(std::fs::read_to_string(ViewsFile::path_for(&csv)).unwrap(), "{\"views\": [{\"name\": \"my filter\", ");
-        assert_eq!(own.case.story.title, "the intrusion", "the two that read were taken");
-        // an empty one holds nothing: it just goes
-        let (dir2, csv2) = folder("sides-empty");
-        std::fs::write(Notes::path_for(&csv2), "").unwrap();
-        let own = of_timeline(&[csv2]).unwrap();
-        assert!(own.said.is_empty(), "{:?}", own.said);
-        assert!(!listed(&dir2).iter().any(|n| n.ends_with(".notes.json")), "{:?}", listed(&dir2));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn side_files_on_a_folder_that_cannot_be_written_are_used_from_where_they_are() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, csv) = folder("sides-ro");
-        old_side_files(&csv);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let own = of_timeline(&[csv.clone()]).unwrap();
-        let listed = listed(&dir);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(own.case.story.title, "the intrusion", "what they hold is in use");
-        if !listed.contains(&"WS01.masstin".to_string()) {
-            assert_eq!(listed, ["WS01.csv", "WS01.notes.json", "WS01.story.json", "WS01.views.json"]);
-            assert!(own.said.iter().any(|s| s.contains("E-VIEW-STATE-WRITE")), "{:?}", own.said);
+        assert!(own.said.is_empty() && own.frozen.is_none(), "{:?} {:?}", own.said, own.frozen);
+        assert_eq!(own.home, crate::timeline_file::Home::own(&dir.join("WS01.masstin")));
+        assert!(own.case.views.merges.is_empty() && own.case.views.subnets.is_empty() && own.case.story.title.is_empty() && own.case.notes.is_empty());
+        assert!(unread_of(&csv).is_empty());
+        assert_eq!(listed(&dir), before, "nothing made, nothing removed");
+        // what the window saves goes to the one file, with nothing of theirs
+        let mut c = own.case;
+        c.story.title = "made now".into();
+        c.save_at(&own.home, &csv).unwrap();
+        let disk = on_disk(&dir.join("WS01.masstin"));
+        assert_eq!((disk["story"]["title"].as_str(), disk["views"]["merges"].as_array().map(|a| a.len()), disk["notes"].as_array().map(|a| a.len())), (Some("made now"), Some(0), Some(0)));
+        let again = of_timeline(&[csv.clone()]).unwrap();
+        assert!(again.said.is_empty(), "{:?}", again.said);
+        assert_eq!(again.case.story.title, "made now");
+        for (p, text) in &others {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), text, "{} is as it was", p.display());
         }
+        assert_eq!(listed(&dir).len(), before.len() + 1);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // inside a case, with a `.masstin` next to the timeline too
+        let (case, host, csv) = case_folder("sides-in-case");
+        let mut others = files_of_before(&host);
+        std::fs::write(host.join("WS01.masstin"), r#"{"masstin_case": 1, "timeline": "WS01.csv", "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "of before"}]}"#).unwrap();
+        others.push((host.join("WS01.masstin"), std::fs::read_to_string(host.join("WS01.masstin")).unwrap()));
+        let before = listed(&host);
+        let own = of_timeline(&[csv.clone()]).unwrap();
+        assert!(own.said.is_empty() && own.frozen.is_none(), "{:?} {:?}", own.said, own.frozen);
+        assert_eq!(own.home, crate::timeline_file::Home { file: case.join("case.agentc00pr"), slot: Some(SLOT.to_string()) });
+        assert!(own.case.views.merges.is_empty() && own.case.story.title.is_empty() && own.case.notes.is_empty());
+        assert_eq!(listed(&case), ["case.json", "processed"], "and no file of the case made by looking");
+        let mut c = own.case;
+        c.story.title = "made now".into();
+        c.save_at(&own.home, &csv).unwrap();
+        let whole = on_disk(&case.join("case.agentc00pr"));
+        let mine = &whole["timelines"][SLOT]["masstin"];
+        assert_eq!((mine["story"]["title"].as_str(), mine["notes"].as_array().map(|a| a.len()), mine["timeline"].as_str()), (Some("made now"), Some(0), Some("WS01.csv")));
+        for (p, text) in &others {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), text, "{} is as it was", p.display());
+        }
+        assert_eq!(listed(&host), before, "next to the timeline nothing made, nothing removed");
+        let _ = std::fs::remove_dir_all(&case);
     }
 
     #[test]
@@ -1139,57 +967,6 @@ mod tests {
         let said = unread_of(&csv);
         assert_eq!(said.len(), 1);
         assert!(said[0].contains("`story.timing` holds"), "{:?}", said);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The side files, checked by what is in them and not by their name alone.
-    #[test]
-    fn a_side_file_is_told_by_its_content() {
-        let (dir, _csv) = folder("side-content");
-        let read = |key: &str, text: &str| {
-            let p = dir.join(format!("x.{key}.json"));
-            std::fs::write(&p, text).unwrap();
-            read_side(key, &p)
-        };
-        let not = |r: SideRead| match r {
-            SideRead::Not(why) => why,
-            SideRead::Empty => panic!("read as empty"),
-            SideRead::Holds(v, _) => panic!("read as {v}"),
-        };
-        // nothing in it
-        for (key, text) in [("views", ""), ("story", "  \n"), ("notes", "\u{feff}"), ("views", "{}"), ("views", r#"{"views": [], "last_style": null, "merges": [], "subnets": []}"#), ("notes", r#"{"notes": []}"#)] {
-            assert!(matches!(read(key, text), SideRead::Empty), "{key} {text}");
-        }
-        let default_story = serde_json::to_string(&Story::default()).unwrap();
-        assert!(matches!(read("story", &default_story), SideRead::Empty), "a story with nothing set");
-        // not what the name says
-        assert!(not(read("views", "{\"views\": [")).contains("is not JSON"));
-        assert!(not(read("views", "[1, 2]")).contains("not an object"));
-        assert!(not(read("views", r#"{"title": "a story under the name of the views"}"#)).contains("none of its keys"));
-        assert!(not(read("story", r#"{"notes": []}"#)).contains("none of its keys"));
-        assert!(not(read("notes", r#"{"views": []}"#)).contains("none of its keys"));
-        assert!(not(read("notes", r#"{"notes": "pivot box"}"#)).contains("`notes`"));
-        assert!(not(read("notes", r#"{"notes": [1, 2]}"#)).contains("`notes[0]`"));
-        assert!(not(read("views", r#"{"views": {}}"#)).contains("`views.views`"));
-        assert!(not(read("views", r#"{"views": [{"foo": 1}]}"#)).contains("`views.views[0]`"));
-        assert!(not(read("story", r#"{"title": 7}"#)).contains("`story.title`"));
-        let p = dir.join("x.story.json");
-        std::fs::write(&p, [0xff, 0xfe, 0x00, 0x41]).unwrap();
-        assert!(not(read_side("story", &p)).contains("is not text"));
-        assert!(not(read_side("views", &dir.join("not-there.views.json"))).contains("cannot be read"));
-        // what it holds: the JSON as the file has it, a field nobody knows too; for the notes, the list
-        match read("views", r#"{"merges": [["a", "b"]], "of_later": 1}"#) {
-            SideRead::Holds(v, unread) => assert!(v == serde_json::json!({"merges": [["a", "b"]], "of_later": 1}) && unread.is_empty()),
-            _ => panic!(),
-        }
-        match read("notes", r#"{"notes": [{"when": "w", "target": "Free", "text": "t"}, 5]}"#) {
-            SideRead::Holds(v, unread) => assert!(v.as_array().is_some_and(|a| a.len() == 2) && unread.len() == 1 && unread[0].path == "[1]"),
-            _ => panic!(),
-        }
-        match read("story", r#"{"title": "t", "timing": "Fast"}"#) {
-            SideRead::Holds(_, unread) => assert_eq!(unread[0].path, "timing"),
-            _ => panic!(),
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

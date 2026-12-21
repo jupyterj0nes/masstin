@@ -537,69 +537,6 @@ pub struct Cli {
     #[arg(long, value_name = "NAME")]
     part: Option<String>,
 
-    /// For `state`: take files an older masstin wrote for a timeline into
-    /// what is kept for the timeline of `-f` (one timeline): its
-    /// `BASE.masstin`, or the `case.agentc00pr` of the agentc00pr case it
-    /// is inside of. The files can be in any folder and carry the name of
-    /// another timeline: for a timeline that was copied somewhere, give the
-    /// files that were next to the original. It is a copy: the files given
-    /// are only read, never changed, moved or removed. Several files are
-    /// given after one `--adopt`, or with `--adopt` again. Each is told by
-    /// the end of its name and checked by its content: `NAME.views.json`
-    /// goes under `views` (saved views, style, merged hosts, subnets),
-    /// `NAME.story.json` under `story` (the presentation),
-    /// `NAME.notes.json` under `notes` (its `notes` list); a `NAME.masstin`
-    /// (masstin's own file of the other timeline) and a per-timeline
-    /// `NAME.agentc00pr` (its `masstin` object) give each of their keys,
-    /// but for `masstin_case`, `timeline` and `timelines`, which name the
-    /// other timeline. Each file ends in one outcome: `taken` (written,
-    /// and read back to check); `kept_existing` (the timeline already has
-    /// that key: a key that is kept is never written over,
-    /// `E-VIEW-STATE-ADOPT-KEPT`); `empty` (no bytes, or nothing set,
-    /// `E-VIEW-STATE-ADOPT-EMPTY`); `unreadable` (not there, not text, not
-    /// JSON, or not what its name says: left alone, `E-VIEW-STATE-ADOPT`,
-    /// and the other files are still taken); `not_mine` (not a file masstin
-    /// keeps things in, a `NAME.procs.csv` or another tool's for instance:
-    /// left alone, `E-VIEW-STATE-ADOPT-NOT-MINE`); `document` (a
-    /// `NAME.hunt.md`, the report of masstin's hunt: masstin keeps nothing
-    /// of it and never reads it back, so where it goes is for whoever
-    /// copies the timeline to decide, `E-VIEW-STATE-ADOPT-DOCUMENT`);
-    /// `not_written` (the file of what is kept could not be written, with
-    /// the code of why: `E-VIEW-STATE-WRITE`, `-CORRUPT`, `-BUSY`,
-    /// `-OTHER`). A file with a part this masstin does not read (a word of
-    /// an enumeration a later masstin added) is taken as found, and the
-    /// part is named (`E-VIEW-STATE-UNREAD`). The writing is one, under the
-    /// lock of the file, so other programs writing at the same moment lose
-    /// nothing; when nothing is taken nothing is written, so running it
-    /// twice leaves the file as it was, byte for byte. The command ends
-    /// with 0 when every file was taken or left for one of the reasons
-    /// above, with 3 when the file of what is kept could not be written,
-    /// with 1 for anything else (no such timeline). `--json` prints the
-    /// result for a program. Example: `masstin -a state -f
-    /// /cases/one/processed/WS01/masstin/WS01.masstin.csv --adopt
-    /// /results/WS01.views.json /results/WS01.notes.json --json`.
-    #[arg(long, value_name = "FILE", num_args = 1..)]
-    adopt: Vec<String>,
-
-    /// For `state --adopt`: print the result as one JSON object on the
-    /// standard output and nothing else there (the lines for a person go
-    /// to the standard error): `{"masstin_adopt": 1, "timeline": the CSV,
-    /// "kept_in": the file written, "slot": the timeline's key in the file
-    /// of a case or null, "changed": whether the file was written, "rev":
-    /// the count of writings of the file of a case or null, "error": null
-    /// or why the file could not be written, "files": [one object a file
-    /// given, in the order given]}`. Each file: `{"path": as given, "kind":
-    /// views | story | notes | state | agentc00pr_state | hunt_report |
-    /// other, "outcome": taken | kept_existing | empty | unreadable |
-    /// not_mine | document | not_written, "code": the E-VIEW-STATE code of
-    /// why it was not taken or null when it was, "key": the key it goes
-    /// under or null for a file of several keys, "keys_taken": [the keys
-    /// written], "keys_kept": [the keys the timeline already had],
-    /// "unread": [the parts this masstin does not read, as
-    /// `views.views[2]`], "detail": a sentence}`.
-    #[arg(long)]
-    json: bool,
-
     /// For `state`, for the tests of the file routine with several
     /// processes: TOOL:KEY:TIMES adds one to the number KEY of TOOL's
     /// object of the timeline, TIMES times, each a writing of its own.
@@ -731,7 +668,7 @@ enum ActionType {
     HostMap,
     /// Write a verdict and notes on rows of a timeline (-f), from a console: what the window's Mark does, without the window. `--rows LINE,LINE` names the rows by their line in the file (the header is line 1, the first row 2; `N:LINE` with several -f), `--verdict suspicious|confirmed|benign|none` and `--notes TEXT` say what to write; one of the two is enough, and the one left out is kept as each row has it. The timeline is written again whole into a file next to it and put in its place only when that worked, so a failure leaves it as it was. Nothing is written when a row is not in the file (E-VIEW-ROW-GONE), when the verdict is not one of the four (E-VIEW-MARK-VERDICT) or when the file is not a masstin timeline (E-VIEW-NOT-TIMELINE). The codes are in docs/viewer.md.
     Mark,
-    /// Say where masstin keeps what it remembers of a timeline (-f), why there, and what is in it; nothing is written to it. It is one file, in one of two places. (1) The timeline is inside a case of agentc00pr, the case workbench (a folder above the timeline holds a `case.json`; the nearest one is the case): the one file of the case, `<case folder>/case.agentc00pr`, under `timelines["<path of the CSV from the case folder, with />"].masstin`, and nothing is written next to the timeline. Example: `/cases/one/processed/WS01/masstin/WS01.csv` is kept in `/cases/one/case.agentc00pr` under `timelines["processed/WS01/masstin/WS01.csv"].masstin`. (2) The timeline is in no case: `DIR/BASE.masstin` next to `DIR/NAME.csv`, BASE being NAME without a `.masstin` at its end (`WS01.masstin.csv` -> `WS01.masstin`), made only when there is something to keep. The object is the same in both: the name of its timeline (`timeline`), the parsers' record (`ingests`), the hunt's (`hunt`), the host map's facts (`hosts`) and what the window keeps (`views`, `story`, `notes`); the verdicts and notes of rows are not there, they are cells of the CSV. `masstin -a state -f timeline.csv` prints the place, the reason, one line a key and the size in bytes; a file an older version left next to the timeline (`NAME.agentc00pr`, `NAME.masstin.masstin`, a `.masstin` next to a timeline of a case) is named as `Read from:` and moves to the one place the next time masstin writes. `--part NAME` writes that part as JSON to `-o FILE` (to the console without `-o`), `--part all` the whole. The file of a case is written under a lock on the file itself, so several windows and tools writing it at once lose nothing; a folder that gives no locks (a network share) is said once with `E-VIEW-STATE-NOLOCK`. A file that is there and does not read is said with `E-VIEW-STATE-CORRUPT` and never written over. A part of it this masstin does not read (a value of another type, a word of an enumeration a later masstin added) is said with `E-VIEW-STATE-UNREAD`, left as it is and written back as found; the rest is used. `--adopt FILE…` takes files an older masstin wrote for a timeline (`NAME.views.json`, `NAME.story.json`, `NAME.notes.json`, a `NAME.masstin`), from any folder, into what is kept for this one, as a copy; `--json` prints what it did for a program. The codes are in docs/viewer.md.
+    /// Say where masstin keeps what it remembers of a timeline (-f), why there, and what is in it; nothing is written to it. It is one file, in one of two places. (1) The timeline is inside a case of agentc00pr, the case workbench (a folder above the timeline holds a `case.json`; the nearest one is the case): the one file of the case, `<case folder>/case.agentc00pr`, under `timelines["<path of the CSV from the case folder, with />"].masstin`, and nothing is written next to the timeline. Example: `/cases/one/processed/WS01/masstin/WS01.csv` is kept in `/cases/one/case.agentc00pr` under `timelines["processed/WS01/masstin/WS01.csv"].masstin`. (2) The timeline is in no case: `DIR/BASE.masstin` next to `DIR/NAME.csv`, BASE being NAME without a `.masstin` at its end (`WS01.masstin.csv` -> `WS01.masstin`), made only when there is something to keep. The object is the same in both: the name of its timeline (`timeline`), the parsers' record (`ingests`), the hunt's (`hunt`), the host map's facts (`hosts`) and what the window keeps (`views`, `story`, `notes`); the verdicts and notes of rows are not there, they are cells of the CSV. Two timelines of one folder whose names give the same BASE (`WS01.csv` and `WS01.masstin.csv`) keep a file each: `WS01.csv` has `WS01.masstin`, and `WS01.masstin.csv` keeps `WS01.masstin.masstin` for as long as that is so. No other file is looked at: what an earlier build kept elsewhere (`NAME.views.json`, `NAME.story.json`, `NAME.notes.json`, a `NAME.agentc00pr` for each timeline, a `.masstin` next to a timeline of a case) is not read, not moved, not removed and not mentioned; there is no option to take it in. `masstin -a state -f timeline.csv` prints the place, the reason, one line a key and the size in bytes. `--part NAME` writes that part as JSON to `-o FILE` (to the console without `-o`), `--part all` the whole. The file of a case is written under a lock on the file itself, so several windows and tools writing it at once lose nothing; a folder that gives no locks (a network share) is said once with `E-VIEW-STATE-NOLOCK`. A file that is there and does not read is said with `E-VIEW-STATE-CORRUPT` and never written over. A part of it this masstin does not read (a value of another type, a word of an enumeration a later masstin added) is said with `E-VIEW-STATE-UNREAD`, left as it is and written back as found; the rest is used. The codes are in docs/viewer.md.
     State,
     /// Open the graph viewer (a window) on timeline CSVs (-f): the lateral-movement graph with its hunt states, filters, neighbourhoods, a replay in time order and the analyst's marks, written back into the CSV. Without -f it opens on a welcome, to open a timeline or ingest evidence (drop it on the window). --focus HOST opens on a host's neighbourhood; --start-time / --end-time bound the window.
     View,
@@ -1070,39 +1007,6 @@ pub async fn run(mut config: Cli) -> Result<(), Box<dyn Error>> {
                 }
                 println!("{} writings made ({} waits of more than {} s)", times, busy, crate::casefile::WAIT.as_secs());
                 return Ok(());
-            }
-            if !config.adopt.is_empty() {
-                let [f] = config.file.as_slice() else { return Err(Box::from(format!("[{}] state --adopt: the files are taken for one timeline: give one with -f", crate::timeline_file::E_ADOPT))) };
-                if !std::path::Path::new(f).is_file() {
-                    return Err(Box::from(format!("[E-VIEW-OPEN] state: {} is not there: name a timeline CSV with -f", f)));
-                }
-                #[cfg(feature = "ui")]
-                {
-                    use std::io::Write;
-                    let report = crate::view::adopt::adopt(f, &config.adopt);
-                    if config.json {
-                        for l in report.lines() {
-                            eprintln!("{}", l);
-                        }
-                        println!("{}", serde_json::to_string_pretty(&report.json())?);
-                    } else {
-                        for l in report.lines() {
-                            println!("{}", l);
-                        }
-                    }
-                    if report.error.is_some() {
-                        let _ = std::io::stdout().flush();
-                        std::process::exit(crate::timeline_file::EXIT_NOT_WRITTEN);
-                    }
-                    return Ok(());
-                }
-                #[cfg(not(feature = "ui"))]
-                {
-                    return Err(Box::from("this masstin was built without the `ui` feature: `-a state --adopt` is not available (the views, the story and the notes are the window's)"));
-                }
-            }
-            if config.json {
-                return Err(Box::from("--json goes with `-a state --adopt`: `--part NAME` already writes a part as JSON"));
             }
             for (k, f) in config.file.iter().enumerate() {
                 if !std::path::Path::new(f).is_file() {
@@ -1867,7 +1771,7 @@ fn validate_folders(config: &Cli) -> Result<(), String> {
         }
         ActionType::State => {
             if config.file.is_empty() {
-                return Err(String::from("For state you must specify the timeline CSV with -f (and, to write a part of what is kept, --part NAME and -o FILE; to take the files an older masstin left, --adopt FILE...)."));
+                return Err(String::from("For state you must specify the timeline CSV with -f (and, to write a part of what is kept, --part NAME and -o FILE)."));
             }
         }
         ActionType::HostMap => {

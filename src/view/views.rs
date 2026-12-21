@@ -9,7 +9,7 @@
 //! the one file of the timeline or in the case (key `views`, see `case`), together with the last style used.
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::query::{Filter, View};
 
@@ -382,18 +382,6 @@ pub struct ViewsFile {
     pub subnets: Vec<(String, String)>,
 }
 
-impl ViewsFile {
-    /// `timeline.csv` -> `timeline.views.json`, next to the first timeline:
-    /// where older versions kept the views of a timeline without a masstin
-    /// file. Read once and taken into the one file (`case::of_timeline`);
-    /// never written now.
-    pub fn path_for(first_csv: &str) -> PathBuf {
-        let p = Path::new(first_csv);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "timeline".into());
-        p.with_file_name(format!("{}.views.json", stem))
-    }
-}
-
 /// Write a file whole or not at all: beside it first, under a name of its
 /// own, then in its place. Written straight over the file, a crash or a
 /// full disk in the middle left half a file.
@@ -521,6 +509,5 @@ mod tests {
         assert_eq!(back.views[0].filter.logon_type, "10");
         assert_eq!(back.views[0].style.rules[0].pattern, "adm*");
         assert!(back.last_style.unwrap().rules[0].glow);
-        assert_eq!(ViewsFile::path_for("D:/x/timeline.csv").file_name().unwrap().to_string_lossy(), "timeline.views.json");
     }
 }

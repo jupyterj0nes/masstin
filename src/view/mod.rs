@@ -7,7 +7,6 @@
 //! account, a details pane for what is selected. Marks (verdict, notes)
 //! go straight into the CSV. No server, no browser.
 
-pub(crate) mod adopt;
 mod app;
 mod case;
 pub(crate) mod codes;
