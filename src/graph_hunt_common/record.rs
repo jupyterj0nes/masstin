@@ -59,10 +59,28 @@ pub fn write(timeline: &str, rec: &HuntRecord) -> std::io::Result<PathBuf> {
     crate::timeline_file::set(timeline, KEY, serde_json::to_value(rec).map_err(std::io::Error::other)?)
 }
 
-/// The record of a timeline, when it has one that reads.
+/// The record of a timeline, when it has one that reads. A field of it
+/// that does not read (a value of another type) is left at its default
+/// alone and said once (`E-VIEW-STATE-UNREAD`); the others are used.
 pub fn read(timeline: &str) -> Option<HuntRecord> {
-    let rec: HuntRecord = serde_json::from_value(crate::timeline_file::get(timeline, KEY)?).ok()?;
+    let raw = crate::timeline_file::get(timeline, KEY)?;
+    let (rec, unread) = record_of(&raw);
+    crate::tolerant::say(timeline, KEY, &unread);
     if rec.masstin_hunt == 0 { None } else { Some(rec) }
+}
+
+fn record_of(raw: &serde_json::Value) -> (HuntRecord, Vec<crate::tolerant::Unread>) {
+    let mut unread = Vec::new();
+    let good = crate::tolerant::good_fields(raw, "", &crate::tolerant::reads::<HuntRecord>(), &crate::tolerant::whole, &mut unread);
+    let rec = crate::tolerant::typed(raw, good, &mut unread);
+    (rec, unread)
+}
+
+/// The lines of `E-VIEW-STATE-UNREAD` for the fields of a timeline's hunt
+/// record that do not read; empty when all do.
+pub fn unread(timeline: &str) -> Vec<String> {
+    let Some(raw) = crate::timeline_file::get(timeline, KEY) else { return Vec::new() };
+    record_of(&raw).1.iter().map(|u| crate::tolerant::warning(&crate::tolerant::kept_of(timeline), KEY, u)).collect()
 }
 
 /// A timeline written anew from another (`--if-hunted new`) was read from
@@ -287,6 +305,39 @@ mod tests {
         assert_eq!(new_name(&hunted, from), dir.join("hunted.hunt-2026-11-12-2.csv"));
         assert_eq!(new_name(&first.to_string_lossy(), from), dir.join("hunted.hunt-2026-11-12-2.csv"), "a copy of a copy keeps one suffix");
         assert_eq!((IfHunted::parse("New"), IfHunted::parse("keep"), IfHunted::parse("overwrite"), IfHunted::parse("x")), (Some(IfHunted::New), Some(IfHunted::Keep), Some(IfHunted::Overwrite), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record of the hunt and the runs of the parsers, with a value of another type and a
+    /// field of a later masstin in each: the rest reads.
+    #[test]
+    fn a_record_with_a_value_that_does_not_read_still_gives_the_rest() {
+        let dir = std::env::temp_dir().join(format!("masstin_hunt_record_later_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tl = dir.join("WS01.csv").to_string_lossy().to_string();
+        let own = dir.join("WS01.masstin");
+        let text = serde_json::json!({
+            "timeline": "WS01.csv",
+            "hunt": {"masstin_hunt": 1, "alpha": "five per cent", "investigation_from": "2026-11-09 00:00:00", "connections": 1109, "method": "of a later masstin", "timelines": "WS01.csv"},
+            "ingests": [{"action": "parse", "sources": ["/ev/WS01.zip"], "depth": 3}, {"action": ["parse"]}, 9],
+        })
+        .to_string();
+        std::fs::write(&own, &text).unwrap();
+        let rec = read(&tl).expect("the record reads but for two fields");
+        assert_eq!((rec.masstin_hunt, rec.investigation_from.as_str(), rec.connections, rec.alpha, rec.timelines.len()), (1, "2026-11-09 00:00:00", 1109, 0.0, 0));
+        let said = unread(&tl);
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said.iter().any(|l| l.starts_with("[E-VIEW-STATE-UNREAD] ") && l.contains("`hunt.alpha` holds") && l.contains("\"five per cent\"")), "{said:#?}");
+        assert!(said.iter().any(|l| l.contains("`hunt.timelines` holds")), "{said:#?}");
+        // the runs of the parsers: the one that reads, and the two that do not said
+        let runs = crate::ingest_record::read(&tl).unwrap();
+        assert_eq!((runs.len(), runs[0].action.as_str(), runs[0].sources.len()), (1, "parse", 1));
+        let said = crate::ingest_record::unread(&tl);
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said[0].contains("`ingests[1]` holds") && said[1].contains("`ingests[2]` holds"), "{said:#?}");
+        // reading wrote nothing
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

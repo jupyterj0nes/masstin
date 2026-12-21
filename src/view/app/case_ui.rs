@@ -54,6 +54,7 @@ impl Viewer {
                     v.case_slot = None;
                     v.case_named = true;
                     v.case_frozen = None;
+                    v.case_aside = c.aside.clone();
                     v.remembered.clear();
                     if v.draft.view == View::Findings && !v.store.edges.iter().any(|e| e.hunt != 0) {
                         v.draft.view = View::All;
@@ -62,6 +63,9 @@ impl Viewer {
                     v.requery(true);
                     v.mark_kept();
                     v.status = if missing.is_empty() { format!("Case {}: {}", name, v.status) } else { format!("Case {}, without {} (not found): {}", name, missing.join(", "), v.status) };
+                    // a part of the case this masstin does not read: said, the rest is in use
+                    let unread = c.aside.said.clone();
+                    v.say_of_the_file(&unread);
                     remember(&[path.to_string_lossy().to_string()]);
                     v.recent = load_recent();
                 }

@@ -147,23 +147,68 @@ pub struct Fact {
 /// The key of the timeline's file the facts are kept under.
 pub const KEY: &str = "hosts";
 
-pub fn read_facts(timeline: &str) -> Vec<Fact> {
-    crate::timeline_file::get(timeline, KEY).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+/// The facts of a timeline, and the items of the list that did not read.
+fn facts_of(raw: &serde_json::Value) -> (Vec<Fact>, Vec<crate::tolerant::Unread>) {
+    let mut unread = Vec::new();
+    let good = crate::tolerant::good_items(raw, "", &crate::tolerant::reads::<Fact>(), &mut unread);
+    let facts = crate::tolerant::typed(raw, good, &mut unread);
+    (facts, unread)
 }
 
-/// Add facts to those of a timeline (each once).
+/// The facts kept for a timeline. A fact that does not read (a value of
+/// another type) is left out alone and said once (`E-VIEW-STATE-UNREAD`):
+/// the others are used, and it stays in the file as it is.
+pub fn read_facts(timeline: &str) -> Vec<Fact> {
+    let Some(raw) = crate::timeline_file::get(timeline, KEY) else { return Vec::new() };
+    let (facts, unread) = facts_of(&raw);
+    crate::tolerant::say(timeline, KEY, &unread);
+    facts
+}
+
+/// The lines of `E-VIEW-STATE-UNREAD` for the facts of a timeline that do
+/// not read; empty when all do.
+pub fn unread_facts(timeline: &str) -> Vec<String> {
+    let Some(raw) = crate::timeline_file::get(timeline, KEY) else { return Vec::new() };
+    facts_of(&raw).1.iter().map(|u| crate::tolerant::warning(&crate::tolerant::kept_of(timeline), KEY, u)).collect()
+}
+
+/// Add facts to those of a timeline (each once). The facts already kept
+/// are not written again: the new ones are added to the list as the file
+/// has it, so a fact this masstin does not read, and a field of a fact it
+/// does not know, stay as they are. A `hosts` that is not a list is left
+/// as it is and the facts are not kept (`E-VIEW-STATE-UNREAD`).
 pub fn write_facts(timeline: &str, facts: &[Fact]) -> std::io::Result<Option<std::path::PathBuf>> {
-    let mut all = read_facts(timeline);
-    let before = all.len();
+    let known = read_facts(timeline);
+    let mut new: Vec<&Fact> = Vec::new();
     for f in facts {
-        if !all.contains(f) {
-            all.push(f.clone());
+        if !known.contains(f) && !new.contains(&f) {
+            new.push(f);
         }
     }
-    if all.len() == before {
+    if new.is_empty() {
         return Ok(None);
     }
-    crate::timeline_file::set(timeline, KEY, serde_json::to_value(&all).map_err(std::io::Error::other)?).map(Some)
+    let add: Vec<serde_json::Value> = new.iter().map(|f| serde_json::to_value(f).map_err(std::io::Error::other)).collect::<std::io::Result<_>>()?;
+    let not_a_list = std::cell::Cell::new(false);
+    let home = crate::timeline_file::change(timeline, &|m| match m.get_mut(KEY) {
+        Some(serde_json::Value::Array(list)) => {
+            not_a_list.set(false);
+            for v in &add {
+                if !list.contains(v) {
+                    list.push(v.clone());
+                }
+            }
+        }
+        Some(v) if !v.is_null() => not_a_list.set(true),
+        _ => {
+            not_a_list.set(false);
+            m.insert(KEY.to_string(), serde_json::Value::Array(add.clone()));
+        }
+    })?;
+    if not_a_list.get() {
+        return Err(crate::timeline_file::coded(crate::timeline_file::E_UNREAD, format!("`{}` in {} is not a list, which this masstin does not read: it is left as it is, and the {} fact(s) of this run are not kept", KEY, home, add.len())));
+    }
+    Ok(Some(home.file))
 }
 
 /// Facts the parsers of this run came upon in evidence that gives no row
@@ -660,6 +705,56 @@ mod tests {
         assert_eq!(entry(&t, "10.0.0.99").level, None, "the other address of DC02 stays out");
         assert_eq!((entry(&t, "10.0.0.9").host.as_str(), entry(&t, "10.0.0.9").level), ("DC09", Some(Level::Strict)));
         assert_eq!(t.merges(Level::Strict, &none).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fact that does not read (a value of another type), a word of `kind` this masstin
+    /// has no use for, a field of a later masstin: the facts that read are used, new ones are
+    /// added, and every item is in the file as it was found.
+    #[test]
+    fn facts_that_do_not_read_are_left_as_found_and_the_others_are_used() {
+        let dir = std::env::temp_dir().join(format!("masstin_hostmap_later_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tl = dir.join("WS01.csv").to_string_lossy().to_string();
+        let own = dir.join("WS01.masstin");
+        let found = serde_json::json!([
+            {"host": "DC01", "address": "10.0.0.1", "kind": "own", "from": "", "to": "", "source": "SYSTEM hive of DC01"},
+            {"host": 7, "address": "10.0.0.2", "kind": "own"},
+            {"host": "SRV01", "address": "10.0.0.5", "kind": "dhcp-lease", "confidence": 0.9, "source": "a kind of later"},
+            "not a fact",
+            {"host": "SRV02", "address": ["10.0.0.6", "10.0.0.7"], "kind": "own"}
+        ]);
+        std::fs::write(&own, serde_json::json!({"masstin_case": 1, "timeline": "WS01.csv", "hosts": found.clone(), "hunt": {"alpha": 0.05}}).to_string()).unwrap();
+        // the two that read are used: one this masstin knows, one of a kind it does not
+        let facts = read_facts(&tl);
+        assert_eq!(facts.iter().map(|f| (f.host.as_str(), f.kind.as_str())).collect::<Vec<_>>(), [("DC01", "own"), ("SRV01", "dhcp-lease")]);
+        // the three that do not are said, each with its code, its place in the list and its value
+        let said = unread_facts(&tl);
+        assert_eq!(said.len(), 3, "{said:#?}");
+        for (name, value) in [("hosts[1]", "\"10.0.0.2\""), ("hosts[3]", "\"not a fact\""), ("hosts[4]", "[\"10.0.0.6\",\"10.0.0.7\"]")] {
+            let line = said.iter().find(|l| l.contains(&format!("`{name}` holds"))).unwrap_or_else(|| panic!("{name}: {said:#?}"));
+            assert!(line.starts_with("[E-VIEW-STATE-UNREAD] ") && line.contains(value) && line.contains("WS01.csv"), "{line}");
+        }
+        // a fact already kept is not written again, a new one is added at the end
+        assert_eq!(write_facts(&tl, &[facts[0].clone()]).unwrap(), None);
+        let new = Fact { host: "DC09".into(), address: "10.0.0.9".into(), kind: "locator".into(), from: String::new(), to: String::new(), source: "Group Policy 5308 on SRV01".into() };
+        assert_eq!(write_facts(&tl, &[new.clone(), new.clone()]).unwrap(), Some(own.clone()));
+        let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
+        let list = disk["hosts"].as_array().unwrap();
+        assert_eq!(list.len(), 6);
+        assert_eq!(serde_json::Value::Array(list[..5].to_vec()), found, "every item that was there is as it was found: the one of another type, the field of later");
+        assert_eq!(list[5]["host"], "DC09");
+        assert_eq!(disk["hunt"]["alpha"].as_f64(), Some(0.05));
+        assert_eq!(read_facts(&tl).len(), 3);
+        assert_eq!(write_facts(&tl, &[new]).unwrap(), None, "and it is there once");
+        // the whole key of another shape: left as it is, and the facts of the run are not kept
+        std::fs::write(&own, r#"{"hosts": {"by_address": {"10.0.0.1": "DC01"}}, "timeline": "WS01.csv"}"#).unwrap();
+        assert!(read_facts(&tl).is_empty());
+        assert!(unread_facts(&tl)[0].contains("`hosts` holds"), "{:?}", unread_facts(&tl));
+        let e = write_facts(&tl, &[facts[0].clone()]).unwrap_err().to_string();
+        assert!(e.starts_with("[E-VIEW-STATE-UNREAD] ") && e.contains("is not a list"), "{e}");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), r#"{"hosts": {"by_address": {"10.0.0.1": "DC01"}}, "timeline": "WS01.csv"}"#, "not a byte changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,17 @@ pub(super) fn link_of(files: &[String], opened_from: Option<String>) -> Option<L
 /// Note in the timelines' masstin files the case they are in.
 fn remember_link(files: &[String], folder: &str) {
     for f in files {
-        let _ = crate::timeline_file::set(f, LINK_KEY, serde_json::json!({ "case": folder }));
+        // (the key's other fields, a later masstin's, stay; a value there that is not an
+        // object is not masstin's to write over)
+        let _ = crate::timeline_file::change(f, &|m| match m.get_mut(LINK_KEY) {
+            Some(serde_json::Value::Object(link)) => {
+                link.insert("case".to_string(), serde_json::Value::from(folder));
+            }
+            Some(v) if !v.is_null() => {}
+            _ => {
+                m.insert(LINK_KEY.to_string(), serde_json::json!({ "case": folder }));
+            }
+        });
     }
 }
 
@@ -572,6 +582,16 @@ mod tests {
         assert_eq!(link_of(&[], None), None);
         // taken to a case: its masstin file says so, next to what else it holds
         crate::timeline_file::set(&tl, "hunt", serde_json::json!({"alpha": 0.05})).unwrap();
+        // (a link of another shape is not masstin's to write over; a field of a later masstin
+        // in the link stays when the case changes)
+        crate::timeline_file::set(&tl, LINK_KEY, serde_json::json!(["of another shape"])).unwrap();
+        remember_link(&[tl.clone()], &a);
+        assert_eq!(crate::timeline_file::get(&tl, LINK_KEY), Some(serde_json::json!(["of another shape"])));
+        assert_eq!(link_of(&[tl.clone()], None), None);
+        crate::timeline_file::set(&tl, LINK_KEY, serde_json::json!({"case": "/gone", "opened": 3})).unwrap();
+        remember_link(&[tl.clone()], &a);
+        assert_eq!(crate::timeline_file::get(&tl, LINK_KEY), Some(serde_json::json!({"case": a.clone(), "opened": 3})));
+        crate::timeline_file::set(&tl, LINK_KEY, serde_json::Value::Null).unwrap();
         remember_link(&[tl.clone()], &a);
         assert_eq!(link_of(&[tl.clone()], None), Some(Link::TakenTo(a.clone())));
         assert_eq!(crate::timeline_file::get(&tl, "hunt").unwrap()["alpha"].as_f64(), Some(0.05));

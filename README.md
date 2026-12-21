@@ -76,7 +76,7 @@ Download `masstin-vX.Y.Z-macos-arm64` (Apple silicon) or `masstin-vX.Y.Z-macos-x
 
 `cargo install masstin`, on stable Rust.
 
-The viewer writes nothing where it runs: a timeline's saved views, story and notes live next to the CSV with its name, the recent list under the user's configuration folder ([where things are kept →](docs/viewer.md#where-things-are-kept)).
+The viewer writes nothing where it runs: a timeline's saved views, story and notes live next to the CSV with its name, the recent list under the user's configuration folder ([where things are kept →](docs/viewer.md#where-things-are-kept)). `masstin -a state -f timeline.csv` says where that is and what it holds, and `--adopt FILE…` takes the files an older masstin left for a timeline (its views, story and notes) into it from any folder, as a copy.
 
 ### The first three steps from a terminal
 

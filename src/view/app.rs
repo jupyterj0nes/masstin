@@ -311,6 +311,10 @@ pub struct Viewer {
     case_named: bool,
     /// Some: `case` is there and does not read, so nothing is written to it
     case_frozen: Option<String>,
+    /// the keys of `case` as they were read: the parts this masstin did
+    /// not read, and the fields it does not know, go back as found with
+    /// every writing (`case::Aside`)
+    case_aside: case::Aside,
     /// what `case` holds of the window's, as last read or written: a save
     /// that would write the same is not made, so a window that changed
     /// nothing leaves no file behind
@@ -1200,7 +1204,10 @@ impl Viewer {
         let named = opts.case.clone().map(std::path::PathBuf::from).and_then(|p| CaseFile::load(&p).ok().map(|c| (p, c)));
         let case_named = named.is_some();
         let (case_path, case_slot, case_file, case_frozen, case_said) = match named {
-            Some((p, c)) => (p, None, c, None, Vec::new()),
+            Some((p, c)) => {
+                let said = c.aside.said.clone();
+                (p, None, c, None, said)
+            }
             None => {
                 let of = if opts.files.is_empty() { vec![ingest::scratch_csv()] } else { opts.files.clone() };
                 let own = case::of_timeline(&of).expect("a timeline is named");
@@ -1281,6 +1288,7 @@ impl Viewer {
             case_slot,
             case_named,
             case_frozen,
+            case_aside: case_file.aside.clone(),
             kept: Default::default(),
             save_said: Default::default(),
             save_failed_with: Default::default(),
@@ -2674,7 +2682,7 @@ impl Viewer {
                 timelines.push(m.clone());
             }
         }
-        CaseFile { masstin_case: 1, timelines, views: self.views_now(), story: self.story.clone(), notes: self.notes.notes.clone() }
+        CaseFile { masstin_case: 1, timelines, views: self.views_now(), story: self.story.clone(), notes: self.notes.notes.clone(), aside: self.case_aside.clone() }
     }
 
     /// What the window keeps is what its file holds (or would hold): from

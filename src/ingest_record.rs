@@ -37,9 +37,27 @@ pub const KEY: &str = "ingests";
 
 /// The runs of the parsers that made the timeline, in order; None when its
 /// file names none.
+/// A run that does not read (a value of another type) is left out alone
+/// and said once (`E-VIEW-STATE-UNREAD`); the others are used.
 pub fn read(timeline: &str) -> Option<Vec<Ingest>> {
-    let v: Vec<Ingest> = serde_json::from_value(crate::timeline_file::get(timeline, KEY)?).ok()?;
+    let raw = crate::timeline_file::get(timeline, KEY)?;
+    let (v, unread) = ingests_of(&raw);
+    crate::tolerant::say(timeline, KEY, &unread);
     if v.is_empty() { None } else { Some(v) }
+}
+
+fn ingests_of(raw: &serde_json::Value) -> (Vec<Ingest>, Vec<crate::tolerant::Unread>) {
+    let mut unread = Vec::new();
+    let good = crate::tolerant::good_items(raw, "", &crate::tolerant::reads::<Ingest>(), &mut unread);
+    let v = crate::tolerant::typed(raw, good, &mut unread);
+    (v, unread)
+}
+
+/// The lines of `E-VIEW-STATE-UNREAD` for the runs of a timeline that do
+/// not read; empty when all do.
+pub fn unread(timeline: &str) -> Vec<String> {
+    let Some(raw) = crate::timeline_file::get(timeline, KEY) else { return Vec::new() };
+    ingests_of(&raw).1.iter().map(|u| crate::tolerant::warning(&crate::tolerant::kept_of(timeline), KEY, u)).collect()
 }
 
 pub fn write(timeline: &str, ingests: Vec<Ingest>) -> std::io::Result<PathBuf> {

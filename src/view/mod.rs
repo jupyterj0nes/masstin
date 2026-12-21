@@ -7,6 +7,7 @@
 //! account, a details pane for what is selected. Marks (verdict, notes)
 //! go straight into the CSV. No server, no browser.
 
+pub(crate) mod adopt;
 mod app;
 mod case;
 pub(crate) mod codes;
@@ -167,6 +168,12 @@ pub fn check_options(opts: &Options) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The parts of what the window keeps of a timeline that this masstin does
+/// not read (`E-VIEW-STATE-UNREAD`), for `-a state` (see `case::unread_of`).
+pub fn unread_of(timeline: &str) -> Vec<String> {
+    case::unread_of(timeline)
 }
 
 /// `-a mark`: a verdict and notes written on rows of timelines, as the

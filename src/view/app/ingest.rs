@@ -456,6 +456,7 @@ impl Viewer {
                         v.case_slot = own.home.slot;
                         v.case_named = false;
                         v.case_frozen = own.frozen;
+                        v.case_aside = own.case.aside;
                         said = own.said;
                     }
                     v.remembered.clear();

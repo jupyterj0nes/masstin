@@ -84,8 +84,33 @@ pub const E_OTHER: &str = "E-VIEW-STATE-OTHER";
 /// keeps is written and checked by reading back, but two programs saving in
 /// the same instant could lose a change.
 pub const E_NOLOCK: &str = "E-VIEW-STATE-NOLOCK";
+/// A warning: a part of what is kept holds a value this build does not read
+/// (another type, a word of an enumeration a later build added). The part is
+/// left as it is and written back as found; the rest is in use.
+pub const E_UNREAD: &str = "E-VIEW-STATE-UNREAD";
+/// `-a state --adopt`: the key a file would go under is already kept for
+/// the timeline. What is kept stays; the file is not taken.
+pub const E_ADOPT_KEPT: &str = "E-VIEW-STATE-ADOPT-KEPT";
+/// `-a state --adopt`: a file with nothing in it to take.
+pub const E_ADOPT_EMPTY: &str = "E-VIEW-STATE-ADOPT-EMPTY";
+/// `-a state --adopt`: a file that is not one masstin keeps things in.
+pub const E_ADOPT_NOT_MINE: &str = "E-VIEW-STATE-ADOPT-NOT-MINE";
+/// `-a state --adopt`: a report of masstin's hunt, a document nothing reads back.
+pub const E_ADOPT_DOCUMENT: &str = "E-VIEW-STATE-ADOPT-DOCUMENT";
+/// What `masstin -a state --adopt` ends with when the file of what is kept
+/// could not be written (0: every file was taken or left for a reason said).
+pub const EXIT_NOT_WRITTEN: i32 = 3;
 
-fn coded(code: &str, text: String) -> std::io::Error {
+/// The code of this family a message carries between brackets, if it carries one.
+pub fn code_in(message: &str) -> Option<&'static str> {
+    let a = message.find("[E-VIEW-STATE-")?;
+    let rest = &message[a + 1..];
+    let b = rest.find(']')?;
+    [E_CORRUPT, E_WRITE, E_ADOPT, E_BUSY, E_PART, E_OTHER, E_NOLOCK, E_UNREAD, E_ADOPT_KEPT, E_ADOPT_EMPTY, E_ADOPT_NOT_MINE, E_ADOPT_DOCUMENT].into_iter().find(|c| *c == &rest[..b])
+}
+
+/// An error with a code of this family in front.
+pub fn coded(code: &str, text: String) -> std::io::Error {
     std::io::Error::other(format!("[{}] {}", code, text))
 }
 

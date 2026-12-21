@@ -459,6 +459,73 @@ mod family_tests {
         assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"], "no copy of it, no temp");
     }
 
+    /// One value a later masstin wrote in each key: before, the window used none of the
+    /// file and wrote nothing to it. Now it opens with the rest, says each part once, and
+    /// what it writes has those parts as they were found.
+    #[test]
+    fn the_window_opens_on_a_file_with_parts_it_does_not_read_and_writes_them_back() {
+        let dir = scratch("one-file-later");
+        let csv = write_csv(&dir, "WS01.csv", &eight(), "\n");
+        let own = dir.join("WS01.masstin");
+        let style = serde_json::to_value(Style::default()).unwrap();
+        let mut later_style = style.clone();
+        later_style["color_by"] = serde_json::json!("Subnet");
+        let found = serde_json::json!({
+            "masstin_case": 1,
+            "timeline": "WS01.csv",
+            "views": {
+                "views": [{"name": "kept view", "filter": {}, "style": style}, {"name": "view of later", "filter": {}, "style": later_style}],
+                "subnets": [["10.0.0.0/24", "servers"], ["10.1.0.0/16", "clients", "vlan 12"]],
+                "panels": {"of_a_later_masstin": true},
+            },
+            "story": {"title": "the intrusion", "timing": "Fast", "pace": 2},
+            "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "start here"}, {"when": "2026-01-01 10:05:00", "target": {"Subnet": "10.0.0.0/24"}, "text": "on a subnet"}],
+            "hunt": {"masstin_hunt": 1, "alpha": 0.05},
+        });
+        std::fs::write(&own, found.to_string()).unwrap();
+        let mut rig = Rig::open_file("one-file-later", &csv);
+        // each part is said, with its code; nothing is frozen
+        assert!(rig.v.case_frozen.is_none(), "{:?}", rig.v.case_frozen);
+        for name in ["views.views[1]", "views.subnets[1]", "story.timing", "notes[1]"] {
+            assert!(rig.v.status.contains(&format!("`{name}` holds a value this masstin does not read")), "{name}: {}", rig.v.status);
+        }
+        assert_eq!(rig.v.status.matches("[E-VIEW-STATE-UNREAD]").count(), 4, "{}", rig.v.status);
+        // the rest is in use
+        assert_eq!(rig.v.saved.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["kept view"]);
+        assert_eq!(rig.v.subnet_defs, vec![("10.0.0.0/24".to_string(), "servers".to_string())]);
+        assert_eq!((rig.v.story.title.as_str(), rig.v.story.timing, rig.v.notes.notes.len()), ("the intrusion", Story::default().timing, 1));
+        assert_eq!(rig.v.notes.notes[0].text, "start here");
+        rig.frames(3);
+        rig.shot("opened-with-unread-parts");
+        assert!(rig.v.store.edges.len() > 0, "the timeline is drawn");
+        // the window works: a note, a title, the timing changed here
+        rig.v.notes.add(NoteTarget::Free, "written here");
+        rig.v.save_notes().unwrap();
+        rig.v.story.title = "renamed".into();
+        rig.v.story.timing = crate::view::present::Timing::Compressed;
+        rig.v.save_story();
+        rig.v.persist();
+        written();
+        rig.frames(2);
+        assert!(!rig.v.status.contains("E-VIEW-STATE-CORRUPT") && !rig.v.status.contains("E-VIEW-STATE-WRITE"), "{}", rig.v.status);
+        let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
+        assert_eq!(disk["views"]["views"][1], found["views"]["views"][1], "the view of later is as it was found");
+        assert_eq!(disk["views"]["views"][0]["name"], "kept view");
+        assert_eq!(disk["views"]["subnets"], found["views"]["subnets"]);
+        assert_eq!(disk["views"]["panels"], found["views"]["panels"]);
+        assert_eq!((disk["story"]["timing"].clone(), disk["story"]["pace"].clone(), disk["story"]["title"].clone()), (serde_json::json!("Fast"), serde_json::json!(2), serde_json::json!("renamed")));
+        assert_eq!(disk["notes"][1], found["notes"][1], "the note on a target of later stays where it was");
+        assert_eq!(disk["notes"].as_array().unwrap().len(), 3);
+        assert_eq!(disk["notes"][2]["text"], "written here");
+        assert_eq!(disk["hunt"], found["hunt"]);
+        assert_eq!(listed(&dir), ["WS01.csv", "WS01.masstin"]);
+        // closed and opened again: the same parts are said, the changes are there
+        drop(rig);
+        let rig = Rig::open_file("one-file-later", &csv);
+        assert_eq!(rig.v.status.matches("[E-VIEW-STATE-UNREAD]").count(), 4, "{}", rig.v.status);
+        assert_eq!((rig.v.story.title.as_str(), rig.v.notes.notes.len()), ("renamed", 2));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_written_keeps_the_session_in_memory() {

@@ -25,15 +25,26 @@
 //! Older versions kept three files next to the timeline when it had no
 //! masstin file (`<timeline>.views.json`, `.story.json`, `.notes.json`).
 //! They are read once, written into the one file, read back to check, and
-//! removed (`of_timeline`).
+//! removed (`of_timeline`). `-a state --adopt` takes the same files from
+//! any folder, as a copy (`super::adopt`); both read them with [`read_side`].
+//!
+//! The object is read key by key, and inside a key part by part
+//! (`crate::tolerant`): a value of another type, or a word of an
+//! enumeration a later masstin added, sets that part aside and no more.
+//! The rest is used, the part is said once (`E-VIEW-STATE-UNREAD`), and
+//! every writing puts it back as it was found ([`Aside`]), with the fields
+//! this masstin does not know.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::notes::{Note, Notes};
-use super::present::Story;
-use super::views::ViewsFile;
+use super::present::{Look, Recording, StepOverride, Story, Stretch};
+use super::views::{SavedView, ViewsFile};
+use crate::tolerant::{self, Unread};
 
 /// The extension a case file carries.
 pub const EXT: &str = "masstin";
@@ -52,6 +63,98 @@ pub struct CaseFile {
     pub story: Story,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// the keys as they were read, for the writing: what this masstin did
+    /// not read of them, and the fields it does not know, go back as found
+    #[serde(skip)]
+    pub aside: Aside,
+}
+
+/// The keys of the object the window reads and writes, besides the
+/// format's version.
+pub const KEYS: [&str; 4] = ["timelines", "views", "story", "notes"];
+
+/// What was read of each key of a case, kept for the writing: the JSON as
+/// found, what this masstin understood of it, and the parts it did not
+/// read. See `crate::tolerant::weave`.
+#[derive(Clone, Default)]
+pub struct Aside {
+    parts: BTreeMap<&'static str, Part>,
+    /// the parts that did not read, each a line with `E-VIEW-STATE-UNREAD`
+    pub said: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Part {
+    raw: Value,
+    base: Value,
+    unread: Vec<Unread>,
+}
+
+impl Aside {
+    /// The parts that did not read, as `key.path` (`story.timing`, `notes[3]`).
+    pub fn unread(&self) -> Vec<String> {
+        self.parts.iter().flat_map(|(k, p)| p.unread.iter().map(move |u| tolerant::named(k, &u.path))).collect()
+    }
+}
+
+/// `views` as this masstin reads it, and the parts it does not: a saved
+/// view, a merge or a subnet that does not read is set aside alone, the
+/// style in use whole.
+pub fn read_views(raw: &Value) -> (ViewsFile, Vec<Unread>) {
+    let mut unread = Vec::new();
+    let good = tolerant::good_fields(
+        raw,
+        "",
+        &tolerant::reads::<ViewsFile>(),
+        &|k, v, at, u| match k {
+            "views" => Some(tolerant::good_items(v, at, &tolerant::reads::<SavedView>(), u)),
+            "merges" | "subnets" => Some(tolerant::good_items(v, at, &tolerant::reads::<(String, String)>(), u)),
+            _ => None,
+        },
+        &mut unread,
+    );
+    let views = tolerant::typed(raw, good, &mut unread);
+    (views, unread)
+}
+
+/// `story` as this masstin reads it, and the parts it does not: a field
+/// alone, a step or a stretch alone, a field of the look or of the
+/// recording alone.
+pub fn read_story(raw: &Value) -> (Story, Vec<Unread>) {
+    let mut unread = Vec::new();
+    let good = tolerant::good_fields(
+        raw,
+        "",
+        &tolerant::reads::<Story>(),
+        &|k, v, at, u| match k {
+            "steps" => Some(tolerant::good_entries(v, at, &tolerant::reads::<StepOverride>(), u)),
+            "stretches" => Some(tolerant::good_items(v, at, &tolerant::reads::<Stretch>(), u)),
+            "look" => Some(tolerant::good_fields(v, at, &tolerant::reads::<Look>(), &tolerant::whole, u)),
+            "recording" => Some(tolerant::good_fields(v, at, &tolerant::reads::<Recording>(), &tolerant::whole, u)),
+            _ => None,
+        },
+        &mut unread,
+    );
+    let story = tolerant::typed(raw, good, &mut unread);
+    (story, unread)
+}
+
+/// `notes` (the list) as this masstin reads it, and the notes it does not.
+pub fn read_notes(raw: &Value) -> (Vec<Note>, Vec<Unread>) {
+    let mut unread = Vec::new();
+    let good = tolerant::good_items(raw, "", &tolerant::reads::<Note>(), &mut unread);
+    let notes = tolerant::typed(raw, good, &mut unread);
+    (notes, unread)
+}
+
+fn put(disk: &mut serde_json::Map<String, Value>, mine: &serde_json::Map<String, Value>) {
+    for (k, v) in mine {
+        // (the version a file already says is the one of the masstin that made it)
+        if k == "masstin_case" && disk.get(k).is_some_and(|d| !d.is_null()) {
+            continue;
+        }
+        disk.insert(k.clone(), v.clone());
+    }
 }
 
 /// `case.masstin`, whatever the case of the extension.
@@ -64,11 +167,54 @@ impl CaseFile {
     /// per-timeline `.agentc00pr` an older version left).
     pub fn load(path: &Path) -> Result<CaseFile, String> {
         match crate::timeline_file::read_object(path) {
-            Ok(Some(m)) => serde_json::from_value(serde_json::Value::Object(m)).map_err(|e| format!("{} is not a masstin case: {}", path.display(), e)),
+            Ok(Some(m)) => Ok(CaseFile::read(&m, &path.display().to_string())),
             Ok(None) => Err(format!("cannot read the case {}: it is not there", path.display())),
             Err(e) if e.to_string().contains(crate::timeline_file::E_CORRUPT) => Err(format!("{} is not a masstin case: {}", path.display(), e)),
             Err(e) => Err(format!("cannot read the case {}: {}", path.display(), e)),
         }
+    }
+
+    /// The case in an object as the file has it, key by key: a key (or a
+    /// part of one) that does not read is set aside and said in
+    /// `aside.said`, with `place` as where it is kept; the others are used.
+    pub fn read(m: &serde_json::Map<String, Value>, place: &str) -> CaseFile {
+        let mut c = CaseFile { masstin_case: m.get("masstin_case").and_then(|v| v.as_u64()).unwrap_or(0) as u32, ..Default::default() };
+        for key in KEYS {
+            if let Some(raw) = m.get(key).filter(|v| !v.is_null()) {
+                c.take(key, raw, place);
+            }
+        }
+        c
+    }
+
+    /// Read one key of the case from its JSON (see [`read`](Self::read)).
+    pub fn take(&mut self, key: &'static str, raw: &Value, place: &str) {
+        let (base, unread) = match key {
+            "views" => {
+                let (v, u) = read_views(raw);
+                self.views = v;
+                (serde_json::to_value(&self.views), u)
+            }
+            "story" => {
+                let (v, u) = read_story(raw);
+                self.story = v;
+                (serde_json::to_value(&self.story), u)
+            }
+            "notes" => {
+                let (v, u) = read_notes(raw);
+                self.notes = v;
+                (serde_json::to_value(&self.notes), u)
+            }
+            "timelines" => {
+                let mut u = Vec::new();
+                let good = tolerant::good_items(raw, "", &tolerant::reads::<String>(), &mut u);
+                self.timelines = tolerant::typed(raw, good, &mut u);
+                (serde_json::to_value(&self.timelines), u)
+            }
+            _ => return,
+        };
+        self.aside.said.extend(unread.iter().map(|u| tolerant::warning(place, key, u)));
+        self.aside.parts.insert(key, Part { raw: raw.clone(), base: base.unwrap_or(Value::Null), unread });
     }
 
     /// Write the case into the file at `path`. Only the keys of the case are
@@ -78,19 +224,23 @@ impl CaseFile {
     /// Nothing is written when the file already says the same.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let mine = self.keys()?;
-        crate::timeline_file::update_object(path, &|disk| {
-            for (k, v) in &mine {
-                disk.insert(k.clone(), v.clone());
-            }
-        })
+        crate::timeline_file::update_object(path, &|disk| put(disk, &mine))
     }
 
-    /// The keys of the case, as they are written.
+    /// The keys of the case, as they are written: what the case holds now,
+    /// with what was set aside when each key was read put back as found.
     fn keys(&self) -> std::io::Result<serde_json::Map<String, serde_json::Value>> {
         let mut c = self.clone();
         c.masstin_case = 1;
         match serde_json::to_value(&c).map_err(std::io::Error::other)? {
-            serde_json::Value::Object(mine) => Ok(mine),
+            serde_json::Value::Object(mut mine) => {
+                for (k, v) in mine.iter_mut() {
+                    if let Some(p) = self.aside.parts.get(k.as_str()) {
+                        *v = tolerant::weave(&p.raw, v.take(), &p.base, &p.unread);
+                    }
+                }
+                Ok(mine)
+            }
             _ => Err(std::io::Error::other("the case is not an object")),
         }
     }
@@ -103,9 +253,7 @@ impl CaseFile {
         let mine = self.keys()?;
         crate::timeline_file::update_at(home, &|disk| {
             let was_empty = disk.is_empty();
-            for (k, v) in &mine {
-                disk.insert(k.clone(), v.clone());
-            }
+            put(disk, &mine);
             crate::timeline_file::named_for(timeline, disk, was_empty);
         })
     }
@@ -121,9 +269,7 @@ impl CaseFile {
         let timeline = timeline.map(|t| t.to_string());
         crate::timeline_file::later(home, move |disk| {
             let was_empty = disk.is_empty();
-            for (k, v) in &mine {
-                disk.insert(k.clone(), v.clone());
-            }
+            put(disk, &mine);
             if let Some(t) = &timeline {
                 crate::timeline_file::named_for(t, disk, was_empty);
             }
@@ -134,7 +280,7 @@ impl CaseFile {
     /// The case at the place of a timeline.
     pub fn load_at(home: &crate::timeline_file::Home) -> Result<CaseFile, String> {
         match crate::timeline_file::read_at(home) {
-            Ok(Some(m)) => serde_json::from_value(serde_json::Value::Object(m)).map_err(|e| format!("{} is not a masstin case: {}", home, e)),
+            Ok(Some(m)) => Ok(CaseFile::read(&m, &home.to_string())),
             Ok(None) => Err(format!("cannot read the case {}: it is not there", home)),
             Err(e) => Err(format!("cannot read the case {}: {}", home, e)),
         }
@@ -148,6 +294,8 @@ impl CaseFile {
             c.views = own.case.views;
             c.story = own.case.story;
             c.notes = own.case.notes;
+            c.aside = own.case.aside;
+            c.aside.parts.remove("timelines");
         }
         c
     }
@@ -183,9 +331,94 @@ pub struct Own {
     pub case: CaseFile,
     /// what went wrong on the way, each with its code; empty when nothing did
     pub said: Vec<String>,
-    /// Some: the file is there and does not read as a case, so nothing is
-    /// written to it (the text says why)
+    /// Some: the file is there and is not a JSON object, or is the one of
+    /// another timeline, so nothing is written to it (the text says why).
+    /// A key of it that does not read does not freeze it: see `case.aside`
     pub frozen: Option<String>,
+}
+
+/// What a side file of an older version holds.
+pub enum SideRead {
+    /// what goes under its key (for the notes, the list), as the file has
+    /// it, and the parts of it this masstin does not read
+    Holds(Value, Vec<Unread>),
+    /// nothing: no bytes, blanks, an object with nothing set
+    Empty,
+    /// it is not what its name says, with why (a text that follows the
+    /// file's name: "is not JSON (…)")
+    Not(String),
+}
+
+/// One of the side files older versions kept (`key`: `views`, `story` or
+/// `notes`), read and checked by its content: it is text, JSON, an object,
+/// it has keys of what masstin kept under that name, and at least one of
+/// them reads. Nothing is written.
+pub fn read_side(key: &str, path: &Path) -> SideRead {
+    let what = match key {
+        "views" => "views",
+        "story" => "story",
+        _ => "notes",
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return SideRead::Not(format!("cannot be read ({e})")),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return SideRead::Not(format!("is not text (UTF-8), so it is not the {what} masstin kept there")) };
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return SideRead::Empty;
+    }
+    let root = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(root)) => root,
+        Ok(_) => return SideRead::Not(format!("is JSON but not an object, so it does not read as the {what} masstin kept there")),
+        Err(e) => return SideRead::Not(format!("is not JSON ({e}): cut short, or edited by hand; it does not read as the {what} masstin kept there")),
+    };
+    if root.is_empty() {
+        return SideRead::Empty;
+    }
+    let known: Vec<String> = match key {
+        "views" => ["views", "last_style", "merges", "subnets"].iter().map(|k| k.to_string()).collect(),
+        "story" => serde_json::to_value(Story::default()).ok().and_then(|v| v.as_object().map(|o| o.keys().cloned().collect())).unwrap_or_default(),
+        _ => vec!["notes".to_string()],
+    };
+    let present: Vec<&String> = root.keys().filter(|k| known.contains(*k)).collect();
+    if present.is_empty() {
+        return SideRead::Not(format!("does not read as the {what} masstin kept there: it has none of its keys ({}{})", known.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if known.len() > 4 { ", …" } else { "" }));
+    }
+    let value = if key == "notes" { root["notes"].clone() } else { Value::Object(root.clone()) };
+    let (unread, unset) = match key {
+        "views" => {
+            let none = |k: &str| root.get(k).is_none_or(|v| v.is_null() || v.as_array().is_some_and(|a| a.is_empty()));
+            (read_views(&value).1, ["views", "last_style", "merges", "subnets"].iter().all(|k| none(k)))
+        }
+        "story" => {
+            let (story, unread) = read_story(&value);
+            let unset = unread.is_empty() && present.len() == root.len() && story == Story::default();
+            (unread, unset)
+        }
+        _ => (read_notes(&value).1, value.as_array().is_some_and(|a| a.is_empty())),
+    };
+    // a key does not read: set aside whole, or a list every item of which was
+    let dead = |k: &str, v: &Value| unread.iter().any(|u| u.path == k) || v.as_array().is_some_and(|a| !a.is_empty() && (0..a.len()).all(|i| unread.iter().any(|u| u.path == tolerant::item(k, i))));
+    let none_reads = unread.iter().any(|u| u.path.is_empty()) || if key == "notes" { dead("", &value) } else { present.iter().all(|k| dead(k, &root[k.as_str()])) };
+    if none_reads {
+        let first = unread.first().map(|u| format!(" (`{}`: {})", tolerant::named(key, &u.path), u.why)).unwrap_or_default();
+        return SideRead::Not(format!("does not read as the {what} masstin kept there{first}"));
+    }
+    if unset {
+        return SideRead::Empty;
+    }
+    SideRead::Holds(value, unread)
+}
+
+/// The parts of what the window keeps of a timeline that this masstin does
+/// not read, each a line with `E-VIEW-STATE-UNREAD`; empty when all read.
+/// Nothing is written. For `-a state`, which says what the window says.
+pub fn unread_of(timeline: &str) -> Vec<String> {
+    match crate::timeline_file::held(timeline) {
+        Ok(Some((home, m))) => CaseFile::read(&m, &home.to_string()).aside.said,
+        _ => Vec::new(),
+    }
 }
 
 /// The side files older versions kept next to a timeline: the key each is
@@ -228,13 +461,12 @@ pub fn of_timeline(timelines: &[String]) -> Option<Own> {
             None
         }
     };
+    // (key by key: one that does not read is set aside and said, the others are used)
     let mut case = match &raw {
         None => CaseFile::default(),
-        Some(m) => serde_json::from_value::<CaseFile>(serde_json::Value::Object(m.clone())).unwrap_or_else(|e| {
-            frozen = Some(format!("[{}] {} holds something that is not what the window keeps there ({}): it is left as it is and nothing is written to it", tf::E_CORRUPT, home, e));
-            CaseFile::default()
-        }),
+        Some(m) => CaseFile::read(m, &home.to_string()),
     };
+    said.extend(case.aside.said.iter().cloned());
     case.masstin_case = 1;
     if case.timelines.is_empty() {
         case.timelines = timelines.iter().map(|t| absolute(t)).collect();
@@ -246,23 +478,15 @@ pub fn of_timeline(timelines: &[String]) -> Option<Own> {
         if has(key) || !side.is_file() {
             continue;
         }
-        let text = match std::fs::read_to_string(&side) {
-            Ok(t) => t,
-            Err(e) => {
-                said.push(format!("[{}] {} cannot be read ({}): it is left where it is and not used", tf::E_ADOPT, side.display(), e));
-                continue;
+        match read_side(key, &side) {
+            SideRead::Not(why) => said.push(format!("[{}] {} {}: it is left where it is and not used", tf::E_ADOPT, side.display(), why)),
+            SideRead::Empty => taken.push((key, side)),
+            SideRead::Holds(value, _) => {
+                let before = case.aside.said.len();
+                case.take(key, &value, &side.display().to_string());
+                said.extend(case.aside.said[before..].iter().cloned());
+                taken.push((key, side));
             }
-        };
-        let read = text.trim().is_empty()
-            || match key {
-                "views" => serde_json::from_str::<ViewsFile>(&text).map(|v| case.views = v).is_ok(),
-                "story" => serde_json::from_str::<Story>(&text).map(|v| case.story = v).is_ok(),
-                _ => serde_json::from_str::<Notes>(&text).map(|v| case.notes = v.notes).is_ok(),
-            };
-        if read {
-            taken.push((key, side));
-        } else {
-            said.push(format!("[{}] {} does not read as the {} masstin kept there: it is left where it is and not used", tf::E_ADOPT, side.display(), key));
         }
     }
     if let Some(why) = &frozen {
@@ -602,15 +826,370 @@ mod tests {
         }
     }
 
+    /// A whole key of another shape: before, the window used none of the file and wrote
+    /// nothing to it. Now that key alone is set aside, said, and written back as found.
     #[test]
-    fn a_file_whose_keys_are_not_the_windows_is_not_written_over() {
+    fn a_key_of_another_shape_is_set_aside_alone_and_the_file_is_still_written() {
         let (dir, csv) = folder("shape");
         let path = dir.join("WS01.masstin");
-        std::fs::write(&path, r#"{"views": [1, 2, 3]}"#).unwrap();
-        let own = of_timeline(&[csv]).unwrap();
-        assert!(own.frozen.as_ref().is_some_and(|w| w.starts_with("[E-VIEW-STATE-CORRUPT] ")), "{:?}", own.frozen);
-        assert_eq!(own.said.len(), 1);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"views": [1, 2, 3]}"#);
+        std::fs::write(&path, r#"{"views": [1, 2, 3], "story": {"title": "kept"}, "hunt": {"alpha": 0.05}}"#).unwrap();
+        let own = of_timeline(&[csv.clone()]).unwrap();
+        assert!(own.frozen.is_none(), "{:?}", own.frozen);
+        assert_eq!(own.said.len(), 1, "{:?}", own.said);
+        assert!(own.said[0].starts_with("[E-VIEW-STATE-UNREAD] ") && own.said[0].contains("`views` holds a value this masstin does not read") && own.said[0].contains("[1,2,3]") && own.said[0].contains("WS01.masstin"), "{:?}", own.said);
+        assert_eq!(own.case.story.title, "kept", "the other keys are in use");
+        assert!(own.case.views.views.is_empty() && own.case.views.merges.is_empty());
+        assert_eq!(own.case.aside.unread(), ["views"]);
+        // nothing is written by reading
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"views": [1, 2, 3], "story": {"title": "kept"}, "hunt": {"alpha": 0.05}}"#);
+        // the window saves (a note, a merge made in this masstin): the key is as found
+        let mut c = own.case;
+        c.notes.push(Note { when: "2026-01-01 10:00:00".into(), target: NoteTarget::Free, text: "new".into() });
+        c.views.merges.push(("10.0.0.5".into(), "SRV01".into()));
+        c.save_at(&own.home, &csv).unwrap();
+        let disk = on_disk(&path);
+        assert_eq!(disk["views"], serde_json::json!([1, 2, 3]), "never replaced by what this masstin has");
+        assert_eq!((disk["notes"][0]["text"].as_str(), disk["story"]["title"].as_str(), disk["hunt"]["alpha"].as_f64()), (Some("new"), Some("kept"), Some(0.05)));
+        // and read again it says the same once more, with the note
+        let again = of_timeline(&[csv]).unwrap();
+        assert_eq!((again.said.len(), again.case.notes.len()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn on_disk(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// A style as masstin writes one, with every field.
+    fn style() -> serde_json::Value {
+        serde_json::to_value(crate::view::views::Style::default()).unwrap()
+    }
+
+    fn view(name: &str) -> serde_json::Value {
+        serde_json::json!({"name": name, "filter": {}, "style": style()})
+    }
+
+    /// The object of a timeline with one thing a later masstin could have written in each
+    /// key, next to things this one reads; and for each, where it is and what it is.
+    fn of_a_later_masstin() -> (serde_json::Value, Vec<(&'static str, serde_json::Value)>) {
+        let mut bad_style = style();
+        bad_style["color_by"] = serde_json::json!("Blue");
+        let mut bad_view = view("coloured by a field of later");
+        bad_view["style"] = bad_style.clone();
+        let mut odd_filter = view("typed wrong");
+        odd_filter["filter"] = serde_json::json!({"hops": "two"});
+        let mut extra_view = view("with more");
+        extra_view["pinned"] = serde_json::json!(true);
+        extra_view["filter"] = serde_json::json!({"user": "alice", "since_build": 9});
+        let whole = serde_json::json!({
+            "masstin_case": 3,
+            "timeline": "WS01.csv",
+            "timelines": ["/ev/WS01.csv", 7],
+            "views": {
+                "views": [view("first"), bad_view.clone(), extra_view.clone(), odd_filter.clone()],
+                "last_style": bad_style.clone(),
+                "merges": [["10.0.0.5", "SRV01"], ["10.0.0.6"], ["10.0.0.7", "SRV02", "more"]],
+                "subnets": [["10.0.0.0/24", "servers"], {"cidr": "10.1.0.0/16"}],
+                "layout": {"of_a_later_masstin": [1, 2]},
+            },
+            "story": {
+                "title": "the intrusion",
+                "timing": "Fast",
+                "step_secs": "slow",
+                "pace": 2,
+                "logo_pos": "Middle",
+                "steps": {"WS01.csv:2": {"caption": "first hop", "emphasis": true, "zoom": 2.0}, "WS01.csv:9": {"skip": "yes"}},
+                "stretches": [{"from": "2026-01-01 10:00", "timing": "Compressed"}, {"timing": "Warp"}],
+                "look": {"focus": false, "accent": [1, 2], "bloom": true},
+                "recording": {"format": "Webm", "fps": 30},
+            },
+            "notes": [
+                {"when": "2026-01-01 10:00:00", "target": "Free", "text": "start here"},
+                {"when": "2026-01-01 10:01:00", "target": {"Subnet": "10.0.0.0/24"}, "text": "a target of later"},
+                {"when": "2026-01-01 10:02:00", "target": {"Host": "SRV01"}, "text": "pivot box", "colour": "red"},
+                {"when": 5, "target": "Free", "text": "typed wrong"},
+                "not a note",
+            ],
+            "hunt": {"masstin_hunt": 1, "alpha": 0.05},
+            "of_a_later_masstin": {"deep": [1, {"x": 2}]},
+        });
+        let unread = vec![
+            ("timelines[1]", serde_json::json!(7)),
+            ("views.views[1]", bad_view),
+            ("views.views[3]", odd_filter),
+            ("views.last_style", bad_style),
+            ("views.merges[1]", serde_json::json!(["10.0.0.6"])),
+            ("views.merges[2]", serde_json::json!(["10.0.0.7", "SRV02", "more"])),
+            ("views.subnets[1]", serde_json::json!({"cidr": "10.1.0.0/16"})),
+            ("story.timing", serde_json::json!("Fast")),
+            ("story.step_secs", serde_json::json!("slow")),
+            ("story.logo_pos", serde_json::json!("Middle")),
+            ("story.steps.WS01.csv:9", serde_json::json!({"skip": "yes"})),
+            ("story.stretches[1]", serde_json::json!({"timing": "Warp"})),
+            ("story.look.accent", serde_json::json!([1, 2])),
+            ("story.recording.format", serde_json::json!("Webm")),
+            ("notes[1]", serde_json::json!({"when": "2026-01-01 10:01:00", "target": {"Subnet": "10.0.0.0/24"}, "text": "a target of later"})),
+            ("notes[3]", serde_json::json!({"when": 5, "target": "Free", "text": "typed wrong"})),
+            ("notes[4]", serde_json::json!("not a note")),
+        ];
+        (whole, unread)
+    }
+
+    /// The value at `views.views[1]`, `story.steps.WS01.csv:9`… of an object.
+    fn at<'a>(whole: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+        let (key, rest) = path.split_once(['.', '[']).map_or((path, ""), |(k, r)| (k, r));
+        let mut v = &whole[key];
+        if rest.is_empty() {
+            return v;
+        }
+        let rest = &path[key.len()..];
+        // (the keys of the steps have dots in them: they are named whole)
+        if let Some(step) = rest.strip_prefix(".steps.") {
+            return &v["steps"][step];
+        }
+        for part in rest.split(['.', '[']).filter(|p| !p.is_empty()) {
+            v = match part.strip_suffix(']') {
+                Some(i) => &v[i.parse::<usize>().unwrap()],
+                None => &v[part],
+            };
+        }
+        v
+    }
+
+    #[test]
+    fn what_a_later_masstin_wrote_is_set_aside_part_by_part_and_the_rest_is_in_use() {
+        for in_case in [false, true] {
+            let (dir, _host, csv) = if in_case {
+                case_folder("later-in-case")
+            } else {
+                let (dir, csv) = folder("later");
+                (dir.clone(), dir, csv)
+            };
+            let path = if in_case { dir.join("case.agentc00pr") } else { dir.join("WS01.masstin") };
+            let (whole, unread) = of_a_later_masstin();
+            let text = if in_case { serde_json::json!({"agentc00pr_file": 2, "rev": 4, "timelines": {SLOT: {"masstin": whole.clone(), "caarea": {"k": 1}}}}).to_string() } else { whole.to_string() };
+            std::fs::write(&path, &text).unwrap();
+            let own = of_timeline(&[csv.clone()]).unwrap();
+            assert!(own.frozen.is_none(), "{:?}", own.frozen);
+            // each part that does not read is said once, with its code, its name and its value
+            assert_eq!(own.said.len(), unread.len(), "{:#?}", own.said);
+            for (name, value) in &unread {
+                let line = own.said.iter().find(|l| l.contains(&format!("`{name}` holds"))).unwrap_or_else(|| panic!("{name} is not said: {:#?}", own.said));
+                assert!(line.starts_with("[E-VIEW-STATE-UNREAD] "), "{line}");
+                assert!(line.contains(&crate::tolerant::short(value)), "{name}: the value is not in {line}");
+                assert!(line.contains(&*path.file_name().unwrap().to_string_lossy()), "{line}");
+            }
+            // the rest is in use
+            let c = &own.case;
+            assert_eq!(c.views.views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["first", "with more"]);
+            assert_eq!(c.views.views[1].filter.user, "alice", "a field nobody knows next to one that reads");
+            assert!(c.views.last_style.is_none());
+            assert_eq!(c.views.merges, vec![("10.0.0.5".to_string(), "SRV01".to_string())]);
+            assert_eq!(c.views.subnets, vec![("10.0.0.0/24".to_string(), "servers".to_string())]);
+            assert_eq!((c.story.title.as_str(), c.story.timing, c.story.step_secs), ("the intrusion", Story::default().timing, Story::default().step_secs));
+            assert_eq!(c.story.steps.len(), 1);
+            assert_eq!(c.story.steps["WS01.csv:2"].caption.as_deref(), Some("first hop"));
+            assert_eq!(c.story.stretches.len(), 1);
+            assert!(!c.story.look.focus && c.story.look.accent.is_none());
+            assert_eq!(c.story.recording.fps, 30);
+            assert_eq!(c.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["start here", "pivot box"]);
+            assert_eq!(c.timelines, vec!["/ev/WS01.csv".to_string()]);
+            // reading wrote nothing
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+            // saved as it is: nothing changed, so nothing is written (not a byte, not a rev)
+            own.case.save_at(&own.home, &csv).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a save of what was read writes nothing");
+
+            // the window changes every key, and the very parts that were set aside
+            let mut c = own.case.clone();
+            c.views.views.push(serde_json::from_value(view("made here")).unwrap());
+            c.views.views[1].filter.user = "bob".into();
+            c.views.last_style = Some(crate::view::views::Style::default());
+            c.views.merges.push(("10.0.0.9".into(), "SRV09".into()));
+            c.story.title = "renamed".into();
+            c.story.timing = crate::view::present::Timing::Compressed;
+            c.story.look.accent = Some([9, 9, 9]);
+            c.story.steps.get_mut("WS01.csv:2").unwrap().skip = true;
+            c.notes.remove(0);
+            c.notes.push(Note { when: "2026-01-02 08:00:00".into(), target: NoteTarget::Free, text: "written here".into() });
+            c.save_at(&own.home, &csv).unwrap();
+            // and through the writer the window uses
+            c.story.title = "renamed twice".into();
+            c.save_later(&own.home, Some(&csv)).unwrap();
+            crate::timeline_file::flush();
+            let disk = on_disk(&path);
+            let mine = if in_case { &disk["timelines"][SLOT]["masstin"] } else { &disk };
+            // every part that did not read is there as it was found
+            for (name, value) in &unread {
+                if *name == "timelines[1]" {
+                    continue;
+                }
+                assert_eq!(at(mine, name), value, "{name} was not written back as found");
+            }
+            assert!(mine["timelines"].as_array().unwrap().contains(&serde_json::json!(7)), "{}", mine["timelines"]);
+            // the fields nobody knows, at every depth
+            assert_eq!(mine["views"]["layout"], serde_json::json!({"of_a_later_masstin": [1, 2]}));
+            assert_eq!(mine["story"]["pace"], 2);
+            assert_eq!(mine["story"]["look"]["bloom"], true);
+            assert_eq!(mine["story"]["steps"]["WS01.csv:2"]["zoom"].as_f64(), Some(2.0));
+            let more = mine["views"]["views"].as_array().unwrap().iter().find(|v| v["name"] == "with more").unwrap();
+            assert_eq!((more["pinned"].clone(), more["filter"]["since_build"].clone(), more["filter"]["user"].clone()), (serde_json::json!(true), serde_json::json!(9), serde_json::json!("bob")));
+            let pivot = mine["notes"].as_array().unwrap().iter().find(|n| n["text"] == "pivot box").unwrap();
+            assert_eq!(pivot["colour"], "red");
+            assert_eq!(mine["of_a_later_masstin"], serde_json::json!({"deep": [1, {"x": 2}]}));
+            assert_eq!(mine["masstin_case"], 3, "the version a later masstin wrote is not put back to this one's");
+            assert_eq!(mine["hunt"]["alpha"].as_f64(), Some(0.05));
+            // what was changed here is there too
+            assert_eq!(mine["story"]["title"], "renamed twice");
+            assert_eq!(mine["story"]["steps"]["WS01.csv:2"]["skip"], true);
+            assert_eq!(mine["views"]["views"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["first", "coloured by a field of later", "with more", "typed wrong", "made here"]);
+            assert_eq!(mine["views"]["merges"].as_array().unwrap().len(), 4);
+            let texts: Vec<&str> = mine["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str()).collect();
+            assert_eq!(texts, ["pivot box", "a target of later", "written here", "typed wrong"], "the note removed here is gone, the ones set aside are at the places they had");
+            if in_case {
+                assert_eq!(disk["timelines"][SLOT]["caarea"]["k"], 1);
+            }
+            // read again by this masstin: the same parts set aside, the same in use plus the changes
+            let again = of_timeline(&[csv.clone()]).unwrap();
+            assert_eq!(again.said.len(), unread.len(), "{:#?}", again.said);
+            assert_eq!((again.case.story.title.as_str(), again.case.notes.len(), again.case.views.views.len()), ("renamed twice", 2, 3));
+            // and a save of that reading writes nothing more
+            let before = std::fs::read_to_string(&path).unwrap();
+            again.case.save_at(&again.home, &csv).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One thing wrong at a time, for each key: the key's other parts and the other keys load.
+    #[test]
+    fn one_value_that_does_not_read_freezes_nothing_else() {
+        let mut blue = style();
+        blue["node_style"] = serde_json::json!("Hologram");
+        let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            // an enumeration word of later, a value of another type, in each key
+            ("views", serde_json::json!({"last_style": blue, "merges": [["a", "b"]]}), "views.last_style"),
+            ("views", serde_json::json!({"views": "none", "merges": [["a", "b"]]}), "views.views"),
+            ("views", serde_json::json!({"merges": {"a": "b"}}), "views.merges"),
+            ("views", serde_json::json!("all of them"), "views"),
+            ("story", serde_json::json!({"title": "t", "timing": "Fast"}), "story.timing"),
+            ("story", serde_json::json!({"title": 9}), "story.title"),
+            ("story", serde_json::json!({"steps": [1]}), "story.steps"),
+            ("story", serde_json::json!({"look": 5}), "story.look"),
+            ("story", serde_json::json!([]), "story"),
+            ("notes", serde_json::json!([{"when": "w", "target": "Nowhere", "text": "t"}]), "notes[0]"),
+            ("notes", serde_json::json!({"notes": []}), "notes"),
+            ("notes", serde_json::json!(4), "notes"),
+            ("timelines", serde_json::json!("WS01.csv"), "timelines"),
+        ];
+        for (key, value, name) in cases {
+            let (dir, csv) = folder("one-bad");
+            let path = dir.join("WS01.masstin");
+            let mut whole = serde_json::json!({"masstin_case": 1, "views": {"subnets": [["10.0.0.0/24", "servers"]]}, "story": {"title": "the story"}, "notes": [{"when": "2026-01-01 10:00:00", "target": "Free", "text": "a note"}]});
+            whole[key] = value.clone();
+            std::fs::write(&path, whole.to_string()).unwrap();
+            let own = of_timeline(&[csv.clone()]).unwrap();
+            assert!(own.frozen.is_none(), "{name}: {:?}", own.frozen);
+            assert_eq!(own.said.len(), 1, "{name}: {:#?}", own.said);
+            assert!(own.said[0].starts_with("[E-VIEW-STATE-UNREAD] ") && own.said[0].contains(&format!("`{name}` holds")), "{name}: {}", own.said[0]);
+            // the other keys
+            if key != "views" {
+                assert_eq!(own.case.views.subnets.len(), 1, "{name}");
+            }
+            if key != "story" {
+                assert_eq!(own.case.story.title, "the story", "{name}");
+            }
+            if key != "notes" {
+                assert_eq!(own.case.notes.len(), 1, "{name}");
+            }
+            // a change of another key is written, and this one is as found
+            let mut c = own.case;
+            let other = if key == "story" { "notes" } else { "story" };
+            if key == "story" {
+                c.notes.push(Note { when: "w".into(), target: NoteTarget::Free, text: "more".into() });
+            } else {
+                c.story.title = "changed".into();
+            }
+            c.save_at(&own.home, &csv).unwrap();
+            let disk = on_disk(&path);
+            assert_ne!(disk[other], whole[other], "{name}: the change of `{other}` is written");
+            assert_eq!(at(&disk, name), at(&whole, name), "{name}: written back as found");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_case_saved_by_name_reads_part_by_part_too() {
+        let (dir, csv) = folder("named-later");
+        let named = dir.join("incident.masstin");
+        std::fs::write(&named, serde_json::json!({"masstin_case": 1, "timelines": [csv.clone()], "story": {"title": "t", "timing": "Fast"}, "notes": [{"when": "w", "target": "Free", "text": "kept"}, 3]}).to_string()).unwrap();
+        let c = CaseFile::load(&named).unwrap();
+        assert_eq!(c.aside.said.len(), 2, "{:#?}", c.aside.said);
+        assert!(c.aside.said.iter().all(|l| l.starts_with("[E-VIEW-STATE-UNREAD] ") && l.contains("incident.masstin")), "{:#?}", c.aside.said);
+        assert_eq!(c.aside.unread(), ["notes[1]", "story.timing"]);
+        assert_eq!((c.story.title.as_str(), c.notes.len(), c.timelines.len()), ("t", 1, 1));
+        let mut c = c;
+        c.story.title = "new".into();
+        c.save(&named).unwrap();
+        let disk = on_disk(&named);
+        assert_eq!((disk["story"]["timing"].clone(), disk["notes"][1].clone(), disk["story"]["title"].clone()), (serde_json::json!("Fast"), serde_json::json!(3), serde_json::json!("new")));
+        // `-a state` says the same lines the window says
+        std::fs::write(dir.join("WS01.masstin"), r#"{"story": {"timing": "Fast"}}"#).unwrap();
+        let said = unread_of(&csv);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("`story.timing` holds"), "{:?}", said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The side files, checked by what is in them and not by their name alone.
+    #[test]
+    fn a_side_file_is_told_by_its_content() {
+        let (dir, _csv) = folder("side-content");
+        let read = |key: &str, text: &str| {
+            let p = dir.join(format!("x.{key}.json"));
+            std::fs::write(&p, text).unwrap();
+            read_side(key, &p)
+        };
+        let not = |r: SideRead| match r {
+            SideRead::Not(why) => why,
+            SideRead::Empty => panic!("read as empty"),
+            SideRead::Holds(v, _) => panic!("read as {v}"),
+        };
+        // nothing in it
+        for (key, text) in [("views", ""), ("story", "  \n"), ("notes", "\u{feff}"), ("views", "{}"), ("views", r#"{"views": [], "last_style": null, "merges": [], "subnets": []}"#), ("notes", r#"{"notes": []}"#)] {
+            assert!(matches!(read(key, text), SideRead::Empty), "{key} {text}");
+        }
+        let default_story = serde_json::to_string(&Story::default()).unwrap();
+        assert!(matches!(read("story", &default_story), SideRead::Empty), "a story with nothing set");
+        // not what the name says
+        assert!(not(read("views", "{\"views\": [")).contains("is not JSON"));
+        assert!(not(read("views", "[1, 2]")).contains("not an object"));
+        assert!(not(read("views", r#"{"title": "a story under the name of the views"}"#)).contains("none of its keys"));
+        assert!(not(read("story", r#"{"notes": []}"#)).contains("none of its keys"));
+        assert!(not(read("notes", r#"{"views": []}"#)).contains("none of its keys"));
+        assert!(not(read("notes", r#"{"notes": "pivot box"}"#)).contains("`notes`"));
+        assert!(not(read("notes", r#"{"notes": [1, 2]}"#)).contains("`notes[0]`"));
+        assert!(not(read("views", r#"{"views": {}}"#)).contains("`views.views`"));
+        assert!(not(read("views", r#"{"views": [{"foo": 1}]}"#)).contains("`views.views[0]`"));
+        assert!(not(read("story", r#"{"title": 7}"#)).contains("`story.title`"));
+        let p = dir.join("x.story.json");
+        std::fs::write(&p, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        assert!(not(read_side("story", &p)).contains("is not text"));
+        assert!(not(read_side("views", &dir.join("not-there.views.json"))).contains("cannot be read"));
+        // what it holds: the JSON as the file has it, a field nobody knows too; for the notes, the list
+        match read("views", r#"{"merges": [["a", "b"]], "of_later": 1}"#) {
+            SideRead::Holds(v, unread) => assert!(v == serde_json::json!({"merges": [["a", "b"]], "of_later": 1}) && unread.is_empty()),
+            _ => panic!(),
+        }
+        match read("notes", r#"{"notes": [{"when": "w", "target": "Free", "text": "t"}, 5]}"#) {
+            SideRead::Holds(v, unread) => assert!(v.as_array().is_some_and(|a| a.len() == 2) && unread.len() == 1 && unread[0].path == "[1]"),
+            _ => panic!(),
+        }
+        match read("story", r#"{"title": "t", "timing": "Fast"}"#) {
+            SideRead::Holds(_, unread) => assert_eq!(unread[0].path, "timing"),
+            _ => panic!(),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

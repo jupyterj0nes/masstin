@@ -64,6 +64,16 @@ pub const STATE_PART: &str = crate::timeline_file::E_PART;
 pub const STATE_OTHER: &str = crate::timeline_file::E_OTHER;
 /// A warning: the folder of the file gives no file locks (a network share).
 pub const STATE_NOLOCK: &str = crate::timeline_file::E_NOLOCK;
+/// A warning: a part of what is kept holds a value this masstin does not read.
+pub const STATE_UNREAD: &str = crate::timeline_file::E_UNREAD;
+/// `-a state --adopt`: the timeline already keeps the key a file would go under.
+pub const STATE_ADOPT_KEPT: &str = crate::timeline_file::E_ADOPT_KEPT;
+/// `-a state --adopt`: a file with nothing in it to take.
+pub const STATE_ADOPT_EMPTY: &str = crate::timeline_file::E_ADOPT_EMPTY;
+/// `-a state --adopt`: a file that is not one masstin keeps things in.
+pub const STATE_ADOPT_NOT_MINE: &str = crate::timeline_file::E_ADOPT_NOT_MINE;
+/// `-a state --adopt`: a report of the hunt, a document nothing reads back.
+pub const STATE_ADOPT_DOCUMENT: &str = crate::timeline_file::E_ADOPT_DOCUMENT;
 /// A timeline that takes more memory than the machine has free.
 pub const MEMORY: &str = "E-VIEW-MEMORY";
 /// OpenGL could not open the window and the CPU could not draw it either.
@@ -99,6 +109,11 @@ pub const ALL: &[(&str, &str)] = &[
     (STATE_PART, "--part that names no part kept"),
     (STATE_OTHER, "the file under the name a timeline would use is another timeline's"),
     (STATE_NOLOCK, "a warning: the folder gives no file locks, so two programs saving at once could lose a change"),
+    (STATE_UNREAD, "a warning: a part of what is kept holds a value this masstin does not read; it is left as found and the rest is used"),
+    (STATE_ADOPT_KEPT, "--adopt: the timeline already keeps that key, which is never written over"),
+    (STATE_ADOPT_EMPTY, "--adopt: a file with nothing in it to take"),
+    (STATE_ADOPT_NOT_MINE, "--adopt: a file that is not one masstin keeps things in"),
+    (STATE_ADOPT_DOCUMENT, "--adopt: a report of the hunt, a document masstin never reads back"),
     (MEMORY, "a timeline that does not fit in the memory that is free"),
     (WINDOW, "neither OpenGL nor the CPU could open the window"),
 ];
