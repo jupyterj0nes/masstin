@@ -3,7 +3,7 @@
 //
 //   Modern Linux distros (Ubuntu 18+, RHEL 8+, Debian 11+) route sshd/PAM
 //   auth events through systemd-journald, NOT to /var/log/auth.log. On a
-//   stock Ubuntu 22 + SSSD + AD host (one of a DFIR lab, say),
+//   stock Ubuntu 22 + SSSD + AD host like LNX01-oldtown in the DFIR lab,
 //   /var/log/auth.log is nearly empty while the binary journals under
 //   /var/log/journal/<machine-id>/*.journal[~] hold every SSH login.
 //

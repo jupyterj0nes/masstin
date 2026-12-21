@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(account_id("alice@DEV.CORP.TEST", "CORP", "SRV01"), "ALICE@DEV");
         // a local account of a machine whose name NetBIOS cuts at 15 characters
         assert_eq!(account_id("vagrant", "BUILD-AGENT-EU-", "BUILD-AGENT-EU-JUMPBOX.corp.test"), "VAGRANT@BUILD-AGENT-EU-JUMPBOX");
-        assert_eq!(account_id("vagrant", "BUILD-AGENT-EU-", "BUILD-AGENT-EU-WEB-SRV01"), "VAGRANT@BUILD-AGENT-EU-WEB-SRV01");
+        assert_eq!(account_id("vagrant", "BUILD-AGENT-EU-", "BUILD-AGENT-EU-DEV-SRV01"), "VAGRANT@BUILD-AGENT-EU-DEV-SRV01");
         assert_eq!(account_id("vagrant", "BUILD-AGENT-EU-", "SRV01"), "VAGRANT@BUILD-AGENT-EU-", "another machine's: as written");
         // machine accounts, the system's own, an address as a domain
         assert_eq!(account_id("LNX01$@EXAMPLE.TEST", "EXAMPLE.TEST", "DC01"), "LNX01_@EXAMPLE");
@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(account_id("uid:1101", "", "LNX01"), "UID_1101");
         // as a person reads it
         assert_eq!(account_shown("Administrator", "partner.test", "SRV01"), "Administrator@PARTNER");
-        assert_eq!(account_shown("alice.smith@DEV.EXAMPLE.TEST", "", "SRV01"), "alice.smith@DEV");
+        assert_eq!(account_shown("ryan.devlead@DEV.EXAMPLE.TEST", "", "SRV01"), "ryan.devlead@DEV");
         assert_eq!(account_shown("root", "", "LNX01"), "root");
         assert_eq!(account_shown("", "CORP", "SRV01"), "");
         assert_eq!((bare_name("DEV\\alice"), bare_name("alice@DEV.CORP"), bare_name(" alice ")), ("alice", "alice", "alice"));

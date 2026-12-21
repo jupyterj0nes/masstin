@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_line_of_the_case_list_gives_its_name_and_folder() {
-        assert_eq!(parse_case_line("ing                          D:\\cases\\case-ing  ·  2 evidence, 1 done, 0 failed, 0 notables, 0 IOCs  ·  updated 2026-11-16T23:49:57Z"), Some(("ing".to_string(), "D:\\cases\\case-ing".to_string())));
+        assert_eq!(parse_case_line("ing                          D:\\demo\\ag-test\\case-ing  ·  2 evidence, 1 done, 0 failed, 0 notables, 0 IOCs  ·  updated 2026-11-16T23:49:57Z"), Some(("ing".to_string(), "D:\\demo\\ag-test\\case-ing".to_string())));
         assert_eq!(parse_case_line("a case with a very long name that goes past the column D:/cases/long  ·  0 evidence"), Some(("a case with a very long name that goes past the column".to_string(), "D:/cases/long".to_string())));
         assert_eq!(parse_case_line("lab                          /home/me/cases/lab  ·  1 evidence"), Some(("lab".to_string(), "/home/me/cases/lab".to_string())));
         assert_eq!(parse_case_line("share                        \\\\nas\\cases\\x  ·  1 evidence"), Some(("share".to_string(), "\\\\nas\\cases\\x".to_string())));

@@ -6746,11 +6746,11 @@ mod rows_option_tests {
             assert!(parse_event(bad).is_err(), "{bad}");
         }
         // a host answers by its name or one merged into it, short or qualified, and an address whole
-        let names = vec!["CORP-DC01".to_string(), "192.0.2.37".to_string(), "corp-dc01.dev.corp.test".to_string()];
-        for asked in ["CORP-DC01", "CORP-DC01.DEV.CORP.TEST", "CORP-DC01.OTHER", "192.0.2.37"] {
+        let names = vec!["DEV-DC01".to_string(), "10.10.0.37".to_string(), "dev-dc01.dev.corp.test".to_string()];
+        for asked in ["DEV-DC01", "DEV-DC01.DEV.CORP.TEST", "DEV-DC01.OTHER", "10.10.0.37"] {
             assert!(host_answers(&names, asked), "{asked}");
         }
-        for asked in ["CORP-DC02", "192.0.2.3", "192"] {
+        for asked in ["DEV-DC02", "10.10.0.3", "10"] {
             assert!(!host_answers(&names, asked), "{asked}");
         }
     }

@@ -387,7 +387,7 @@ pub struct Cli {
     /// whole hunt, when the timelines themselves say whose it is. A
     /// timeline names an origin by its name when the event gives one and
     /// by its address when it does not, so one machine is often two
-    /// origins (`DC01` and `192.0.2.37`), each with part of its
+    /// origins (`DEV-DC01` and `10.10.0.37`), each with part of its
     /// connections; merged, the hunt profiles one machine, and a login
     /// from a host to its own address is no connection. The level says
     /// which evidence is taken without asking: `strict` (what a machine

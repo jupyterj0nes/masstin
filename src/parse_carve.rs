@@ -699,10 +699,10 @@ mod validator_tests {
 
     #[test]
     fn the_carved_files_are_named_by_their_image_not_the_temp_folder() {
-        let p = "C:/Users/someone/AppData/Local/Temp/masstin_carve_extract/0_srv01.vmdk/Security.evtx";
-        assert_eq!(crate::parse::carved_image_name(p).as_deref(), Some("srv01.vmdk"));
+        let p = "C:/Users/someone/AppData/Local/Temp/masstin_carve_extract/0_dev-srv01.vmdk/Security.evtx";
+        assert_eq!(crate::parse::carved_image_name(p).as_deref(), Some("dev-srv01.vmdk"));
         let label = crate::parse::source_label_for_path(p);
-        assert_eq!(label, "[CARVED]  srv01.vmdk");
+        assert_eq!(label, "[CARVED]  dev-srv01.vmdk");
         assert!(!label.contains("Temp") && !label.contains("someone"));
         let win = r"C:\Users\x\AppData\Local\Temp\masstin_carve_extract\3_HR.e01\a.evtx";
         assert_eq!(crate::parse::carved_image_name(win).as_deref(), Some("HR.e01"));
