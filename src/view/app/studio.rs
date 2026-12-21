@@ -1231,8 +1231,8 @@ fn studio_preview(ui: &mut egui::Ui, st: &Studio, h: f32) {
 mod tests {
     use super::*;
 
-    const FORTI: &str = r#"date=2026-11-10 time=00:41:02 devname="FGT-LEO" type="event" subtype="vpn" action="ssl-login-fail" remip=203.0.113.45 user="admin" reason="denied" msg="SSL user failed to logged in"
-date=2026-11-10 time=08:02:11 devname="FGT-LEO" type="event" subtype="vpn" action="tunnel-up" remip=198.51.100.7 user="ana.ruiz" tunneltype="ssl-web""#;
+    const FORTI: &str = r#"date=2026-11-10 time=00:41:02 devname="FGT-HQ" type="event" subtype="vpn" action="ssl-login-fail" remip=203.0.113.45 user="admin" reason="denied" msg="SSL user failed to logged in"
+date=2026-11-10 time=08:02:11 devname="FGT-HQ" type="event" subtype="vpn" action="tunnel-up" remip=198.51.100.7 user="ana.ruiz" tunneltype="ssl-web""#;
 
     fn studio() -> Studio {
         let mut st = Studio::default();
@@ -1259,7 +1259,7 @@ date=2026-11-10 time=08:02:11 devname="FGT-LEO" type="event" subtype="vpn" actio
         let r0 = st.outcomes[0].record.clone().unwrap();
         assert_eq!(r0.event_type, "FAILED_LOGON");
         assert_eq!(r0.time_created, "2026-11-10 00:41:02");
-        assert_eq!(r0.computer, "FGT-LEO");
+        assert_eq!(r0.computer, "FGT-HQ");
         assert_eq!(r0.ip_address, "203.0.113.45");
         assert_eq!(r0.target_user_name, "admin");
         assert!(parse_time(&r0.time_created).is_some());

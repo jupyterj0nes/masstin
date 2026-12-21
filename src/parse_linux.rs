@@ -1803,7 +1803,7 @@ fn parse_secure_or_messages_to(
 // its program, followed by a SOCKADDR record with the address and port:
 //
 //   type=SYSCALL msg=audit(1763418000.123:456): arch=c000003e syscall=42 success=yes exit=0 ... pid=1250 auid=1000 ... ses=5 comm="ssh" exe="/usr/bin/ssh" key="netconn"
-//   type=SOCKADDR msg=audit(1763418000.123:456): saddr=020000160A0A00260000000000000000
+//   type=SOCKADDR msg=audit(1763418000.123:456): saddr=02000016C00002260000000000000000
 //
 // That is the source's own record of the hop out, tied to the session that
 // made it: not "a login left this host while that session was open" but
@@ -4768,24 +4768,24 @@ mod review_2026_11_tests {
         let log = [
             // the login: sshd 4242 opens login session 5 for uid 1000
             r#"type=USER_LOGIN msg=audit(1763418000.100:400): pid=4242 uid=0 auid=1000 ses=5 msg='op=login id=1000 exe="/usr/sbin/sshd" hostname=10.0.0.5 addr=10.0.0.5 terminal=/dev/pts/0 res=success'"#,
-            // that session runs ssh to 10.10.0.38:22 (0x0A0A0026, port 0x0016)
+            // that session runs ssh to 192.0.2.38:22 (0xC0000226, port 0x0016)
             r#"type=SYSCALL msg=audit(1763418060.200:410): arch=c000003e syscall=42 success=yes exit=0 a0=3 a1=7ffd0 a2=10 a3=0 items=0 ppid=4250 pid=4300 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=5 comm="ssh" exe="/usr/bin/ssh" key="netconn""#,
-            r#"type=SOCKADDR msg=audit(1763418060.200:410): saddr=020000160A0A00260000000000000000"#,
+            r#"type=SOCKADDR msg=audit(1763418060.200:410): saddr=02000016C00002260000000000000000"#,
             // the same again a few seconds later: the same connection being made
             r#"type=SYSCALL msg=audit(1763418065.200:411): arch=c000003e syscall=42 success=yes exit=0 a0=3 a2=10 items=0 ppid=4250 pid=4300 auid=1000 uid=1000 tty=pts0 ses=5 comm="ssh" exe="/usr/bin/ssh" key="netconn""#,
-            r#"type=SOCKADDR msg=audit(1763418065.200:411): saddr=020000160A0A00260000000000000000"#,
+            r#"type=SOCKADDR msg=audit(1763418065.200:411): saddr=02000016C00002260000000000000000"#,
             // a web request of the session, a daemon's connect, a loopback one, a failed one: not rows
             r#"type=SYSCALL msg=audit(1763418070.200:412): arch=c000003e syscall=42 success=yes exit=0 a0=3 a2=10 items=0 pid=4301 auid=1000 uid=1000 ses=5 comm="curl" exe="/usr/bin/curl" key="netconn""#,
             r#"type=SOCKADDR msg=audit(1763418070.200:412): saddr=020001BB5DB8D8220000000000000000"#,
             r#"type=SYSCALL msg=audit(1763418071.200:413): arch=c000003e syscall=42 success=yes exit=0 a0=3 a2=10 items=0 pid=900 auid=4294967295 uid=0 ses=4294967295 comm="smbd" exe="/usr/sbin/smbd" key="netconn""#,
-            r#"type=SOCKADDR msg=audit(1763418071.200:413): saddr=020001BD0A0A00260000000000000000"#,
+            r#"type=SOCKADDR msg=audit(1763418071.200:413): saddr=020001BDC00002260000000000000000"#,
             r#"type=SYSCALL msg=audit(1763418072.200:414): arch=c000003e syscall=42 success=yes exit=0 a0=3 a2=10 items=0 pid=4302 auid=1000 uid=1000 ses=5 comm="ssh" exe="/usr/bin/ssh" key="netconn""#,
             r#"type=SOCKADDR msg=audit(1763418072.200:414): saddr=020000167F0000010000000000000000"#,
             r#"type=SYSCALL msg=audit(1763418073.200:415): arch=c000003e syscall=42 success=no exit=-111 a0=3 a2=10 items=0 pid=4303 auid=1000 uid=1000 ses=5 comm="ssh" exe="/usr/bin/ssh" key="netconn""#,
-            r#"type=SOCKADDR msg=audit(1763418073.200:415): saddr=020000160A0A00270000000000000000"#,
+            r#"type=SOCKADDR msg=audit(1763418073.200:415): saddr=02000016C00002270000000000000000"#,
             // SMB from the same session, on a non-blocking socket (still connecting), in the enriched form
             r#"type=SYSCALL msg=audit(1763418120.300:420): arch=c000003e syscall=42 success=no exit=-115 a0=4 a2=10 items=0 pid=4310 auid=1000 uid=1000 ses=5 comm="smbclient" exe="/usr/bin/smbclient" key="netconn" ARCH=x86_64 SYSCALL=connect AUID="alice" UID="alice""#,
-            r#"type=SOCKADDR msg=audit(1763418120.300:420): saddr=020001BD0A0A00250000000000000000 SADDR={ saddr_fam=inet laddr=10.10.0.37 lport=445 }"#,
+            r#"type=SOCKADDR msg=audit(1763418120.300:420): saddr=020001BDC00002250000000000000000 SADDR={ saddr_fam=inet laddr=192.0.2.37 lport=445 }"#,
             // a session with no login in the log, to RDP over IPv6
             r#"type=SYSCALL msg=audit(1763418200.300:430): arch=c00000b7 syscall=203 success=yes exit=0 a0=4 items=0 pid=5000 auid=1001 uid=1001 ses=9 comm="xfreerdp" exe="/usr/bin/xfreerdp" key="netconn""#,
             r#"type=SOCKADDR msg=audit(1763418200.300:430): saddr=0A000D3D00000000FD000000000000000000000000000007000000000000"#,
@@ -4804,21 +4804,21 @@ mod review_2026_11_tests {
         AUDIT_SESSIONS.lock().unwrap().retain(|x| x.0 != host);
         assert_eq!(sessions, vec![(host.clone(), 5, 4242, 1763418000)]);
         assert_eq!(mine.iter().map(|c| (c.addr.as_str(), c.port, c.ses, c.user.as_str(), c.comm.as_str())).collect::<Vec<_>>(), vec![
-            ("10.10.0.38", 22, 5, "alice", "ssh"),
-            ("10.10.0.38", 22, 5, "alice", "ssh"),
-            ("10.10.0.37", 445, 5, "alice", "smbclient"),
+            ("192.0.2.38", 22, 5, "alice", "ssh"),
+            ("192.0.2.38", 22, 5, "alice", "ssh"),
+            ("192.0.2.37", 445, 5, "alice", "smbclient"),
             ("fd00::7", 3389, 9, "uid:1001", "xfreerdp"),
         ]);
         let rows = audit_connect_rows(mine, &sessions);
         let cells: Vec<Vec<String>> = rows.iter().map(|(_, l)| l.trim_end().split(',').map(|c| c.trim_matches('"').to_string()).collect()).collect();
         assert_eq!(rows.len(), 3, "{:?}", rows);
         // time, destination, CONNECT, AUDIT_CONNECT, logon type, -, -, origin, -, the session's account, -, the logon ID of the login
-        assert_eq!(cells[0][..12], ["2025-11-17T22:21:00+00:00", "10.10.0.38", "CONNECT", "AUDIT_CONNECT", "SSH", "", "", host.as_str(), "", "alice", "", "4242"]);
-        assert_eq!(cells[1][..12], ["2025-11-17T22:22:00+00:00", "10.10.0.37", "CONNECT", "AUDIT_CONNECT", "3", "", "", host.as_str(), "", "alice", "", "4242"]);
+        assert_eq!(cells[0][..12], ["2025-11-17T22:21:00+00:00", "192.0.2.38", "CONNECT", "AUDIT_CONNECT", "SSH", "", "", host.as_str(), "", "alice", "", "4242"]);
+        assert_eq!(cells[1][..12], ["2025-11-17T22:22:00+00:00", "192.0.2.37", "CONNECT", "AUDIT_CONNECT", "3", "", "", host.as_str(), "", "alice", "", "4242"]);
         assert_eq!((cells[2][1].as_str(), cells[2][4].as_str(), cells[2][11].as_str()), ("fd00::7", "10", "ses:9"));
-        assert!(rows[0].1.contains(r#","ssh to 10.10.0.38:22, auditd login session 5","#), "{}", rows[0].1);
+        assert!(rows[0].1.contains(r#","ssh to 192.0.2.38:22, auditd login session 5","#), "{}", rows[0].1);
         assert_eq!(audit_saddr("0100"), None);
-        assert_eq!(audit_saddr("020000160A0A0026"), Some(("10.10.0.38".to_string(), 22)));
+        assert_eq!(audit_saddr("02000016C0000226"), Some(("192.0.2.38".to_string(), 22)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4829,34 +4829,34 @@ mod review_2026_11_tests {
         d
     }
 
-    /// sshd's own lines, from the lab (LEO-LNX01, OpenSSH 8.9, 2026-11-16):
+    /// sshd's own lines, from the lab (OpenSSH 8.9):
     /// a client announced itself with account names written to look like
     /// log lines. Every one is a failed logon from the client's address
     /// and none is a logon of root from the address in the name.
     #[test]
     fn an_account_name_that_looks_like_a_log_line_forges_nothing() {
         let log = "\
-Nov 16 07:33:44 LEO-LNX01 sshd[32166]: Invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 10.10.0.49 port 59318
-Nov 16 07:33:45 LEO-LNX01 sshd[32166]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 10.10.0.49 port 59318 [preauth]
-Nov 16 07:33:45 LEO-LNX01 sshd[32168]: Invalid user x] from 10.10.0.49 port 59322
-Nov 16 07:33:45 LEO-LNX01 sshd[32168]: Connection closed by invalid user x] 10.10.0.49 port 59322 [preauth]
-Nov 16 07:33:45 LEO-LNX01 sshd[32170]: Invalid user User root from 8.8.8.7 not allowed because from 10.10.0.49 port 59334
-Nov 16 07:33:45 LEO-LNX01 sshd[32170]: Connection closed by invalid user User root from 8.8.8.7 not allowed because 10.10.0.49 port 59334 [preauth]
-Nov 16 07:33:45 LEO-LNX01 sshd[32172]: Invalid user masstin b2 plain from 10.10.0.49 port 59346
-Nov 16 07:33:45 LEO-LNX01 sshd[32172]: Connection closed by invalid user masstin b2 plain 10.10.0.49 port 59346 [preauth]
+Nov 16 07:33:44 LNX01 sshd[32166]: Invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 192.0.2.49 port 59318
+Nov 16 07:33:45 LNX01 sshd[32166]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 192.0.2.49 port 59318 [preauth]
+Nov 16 07:33:45 LNX01 sshd[32168]: Invalid user x] from 192.0.2.49 port 59322
+Nov 16 07:33:45 LNX01 sshd[32168]: Connection closed by invalid user x] 192.0.2.49 port 59322 [preauth]
+Nov 16 07:33:45 LNX01 sshd[32170]: Invalid user User root from 8.8.8.7 not allowed because from 192.0.2.49 port 59334
+Nov 16 07:33:45 LNX01 sshd[32170]: Connection closed by invalid user User root from 8.8.8.7 not allowed because 192.0.2.49 port 59334 [preauth]
+Nov 16 07:33:45 LNX01 sshd[32172]: Invalid user masstin b2 plain from 192.0.2.49 port 59346
+Nov 16 07:33:45 LNX01 sshd[32172]: Connection closed by invalid user masstin b2 plain 192.0.2.49 port 59346 [preauth]
 ";
         let d = tmp("forged");
         let p = d.join("auth.log");
         fs::write(&p, log).unwrap();
-        let evs = parse_secure_or_messages(&p, "LEO-LNX01", true, Some(2026), &crate::linux_tz::LocalTz::Utc);
+        let evs = parse_secure_or_messages(&p, "LNX01", true, Some(2026), &crate::linux_tz::LocalTz::Utc);
         let got: Vec<(String, String, String)> = evs.iter().map(|e| (e.evt.clone(), e.user.clone(), e.remote.clone())).collect();
         assert_eq!(
             got,
             [
-                ("SSH_FAILED".to_string(), "Accepted password for root from 8.8.8.8 port 1 ssh2".to_string(), "10.10.0.49".to_string()),
-                ("SSH_FAILED".to_string(), "x]".to_string(), "10.10.0.49".to_string()),
-                ("SSH_FAILED".to_string(), "User root from 8.8.8.7 not allowed because".to_string(), "10.10.0.49".to_string()),
-                ("SSH_FAILED".to_string(), "masstin b2 plain".to_string(), "10.10.0.49".to_string()),
+                ("SSH_FAILED".to_string(), "Accepted password for root from 8.8.8.8 port 1 ssh2".to_string(), "192.0.2.49".to_string()),
+                ("SSH_FAILED".to_string(), "x]".to_string(), "192.0.2.49".to_string()),
+                ("SSH_FAILED".to_string(), "User root from 8.8.8.7 not allowed because".to_string(), "192.0.2.49".to_string()),
+                ("SSH_FAILED".to_string(), "masstin b2 plain".to_string(), "192.0.2.49".to_string()),
             ]
         );
         let _ = fs::remove_dir_all(&d);
@@ -4878,9 +4878,9 @@ Nov 16 07:33:45 LEO-LNX01 sshd[32172]: Connection closed by invalid user masstin
         }
         // the same words inside a line of another kind are not a logon
         for l in [
-            "web01 sshd[1]: Invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 10.10.0.49 port 59318",
-            "web01 sshd[1]: Failed password for invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 10.10.0.49 port 5 ssh2",
-            "web01 sshd[1]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 10.10.0.49 port 59318 [preauth]",
+            "web01 sshd[1]: Invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 192.0.2.49 port 59318",
+            "web01 sshd[1]: Failed password for invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 from 192.0.2.49 port 5 ssh2",
+            "web01 sshd[1]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 192.0.2.49 port 59318 [preauth]",
             "web01 sshd[1]: x]: Accepted password for root from 8.8.8.9 port 2 ssh2",
         ] {
             assert!(SSH_OK_RE.captures(l).is_none(), "{}", l);
@@ -4900,7 +4900,7 @@ Nov 16 07:33:45 LEO-LNX01 sshd[32172]: Connection closed by invalid user masstin
             Some(("password".into(), true, "a from 8.8.8.8 port 1 ssh2: x y".into(), "203.0.113.9".into()))
         );
         assert!(SSH_NOTALLOWED_RE.is_match("web01 sshd[9]: User bob from host.example not allowed because not listed in AllowUsers"));
-        assert!(!SSH_NOTALLOWED_RE.is_match("web01 sshd[9]: Invalid user User root from 8.8.8.7 not allowed because from 10.10.0.49 port 59334"));
+        assert!(!SSH_NOTALLOWED_RE.is_match("web01 sshd[9]: Invalid user User root from 8.8.8.7 not allowed because from 192.0.2.49 port 59334"));
     }
 
     #[test]
@@ -4917,8 +4917,8 @@ Nov 16 07:33:45 LEO-LNX01 sshd[32172]: Connection closed by invalid user masstin
         assert_eq!(t("web01 sshd[1]: Did not receive identification string from 203.0.113.9 port 4242"), Some(("203.0.113.9".into(), "preauth-no-ident".into())));
         assert_eq!(t("web01 sshd[1]: Bad protocol version identification 'GET / from 8.8.8.8' from 203.0.113.9 port 4242"), Some(("203.0.113.9".into(), "preauth-bad-proto".into())));
         // the lab's line: the address is the client's, whatever the name says
-        let (src, detail) = t("LEO-LNX01 sshd[32166]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 10.10.0.49 port 59318 [preauth]").unwrap();
-        assert_eq!(src, "10.10.0.49");
+        let (src, detail) = t("LNX01 sshd[32166]: Connection closed by invalid user Accepted password for root from 8.8.8.8 port 1 ssh2 192.0.2.49 port 59318 [preauth]").unwrap();
+        assert_eq!(src, "192.0.2.49");
         assert!(detail.starts_with("preauth-closed invalid-user=Accepted password"));
         assert_eq!(t("web01 sshd[1]: Read from socket failed: Connection reset by peer [preauth]"), None);
         // inside another line they are nothing

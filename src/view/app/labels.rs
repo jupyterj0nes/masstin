@@ -173,7 +173,7 @@ mod extent_tests {
 
     #[test]
     fn a_name_below_makes_the_host_reach_further_down() {
-        let (half, up, down) = host_extent("LEO-WORKSTATION-01", 20.0, LabelPos::Below, 12.0);
+        let (half, up, down) = host_extent("ACC-WORKSTATION-01", 20.0, LabelPos::Below, 12.0);
         assert_eq!(up, 20.0);
         assert!(down > 20.0 + 8.0 + 12.0);
         assert!(half > 20.0, "a long name is wider than the host");

@@ -1393,7 +1393,7 @@ mod rewrite_tests {
 
     #[test]
     fn the_filename_column_is_found_by_name_and_the_rest_kept() {
-        let line = r#"2026-11-03 10:43:56,lab-xfs,LOGON,ACCEPT,SSH,vagrant,"",,10.10.0.50,"","",1200,"sshd, publickey",/tmp/masstin_image_extract/0_srv.e01/linux_logs_extracted/partition_0/var/log/secure,,,,,"#;
+        let line = r#"2026-11-03 10:43:56,lab-xfs,LOGON,ACCEPT,SSH,vagrant,"",,192.0.2.50,"","",1200,"sshd, publickey",/tmp/masstin_image_extract/0_srv.e01/linux_logs_extracted/partition_0/var/log/secure,,,,,"#;
         let fields = split_csv_line(line);
         assert_eq!(fields.len(), 19);
         assert_eq!(fields[12], r#""sshd, publickey""#);
@@ -1418,7 +1418,7 @@ mod xfs_tests {
     use super::*;
     use fs_core::{BlockDevice, FileDevice};
 
-    const SECURE: &[u8] = b"Nov  3 10:43:56 lab-xfs sshd[1200]: Accepted publickey for vagrant from 10.10.0.50 port 51234 ssh2: ED25519 SHA256:abc\nNov  3 10:44:01 lab-xfs sshd[1200]: pam_unix(sshd:session): session opened for user vagrant by (uid=0)\n";
+    const SECURE: &[u8] = b"Nov  3 10:43:56 lab-xfs sshd[1200]: Accepted publickey for vagrant from 192.0.2.50 port 51234 ssh2: ED25519 SHA256:abc\nNov  3 10:44:01 lab-xfs sshd[1200]: pam_unix(sshd:session): session opened for user vagrant by (uid=0)\n";
 
     /// An XFS volume made by the driver itself, holding the files masstin
     /// looks for and one it does not: the extraction takes exactly those.

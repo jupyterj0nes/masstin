@@ -1215,13 +1215,13 @@ mod tests {
 
     #[test]
     fn an_equals_pattern_is_exact() {
-        let p = Pattern::parse_list("=PTR-DC01");
-        assert!(Pattern::any(&p, "ptr-dc01"));
-        assert!(!Pattern::any(&p, "PTR-DC01$"));
-        assert!(!Pattern::any(&p, "RF-PTR-DC01"));
-        let n = Pattern::parse_list("!=PTR-DC01");
-        assert!(!Pattern::any(&n, "PTR-DC01"));
-        assert!(Pattern::any(&n, "PTR-DC01$"));
+        let p = Pattern::parse_list("=CORP-DC01");
+        assert!(Pattern::any(&p, "corp-dc01"));
+        assert!(!Pattern::any(&p, "CORP-DC01$"));
+        assert!(!Pattern::any(&p, "X-CORP-DC01"));
+        let n = Pattern::parse_list("!=CORP-DC01");
+        assert!(!Pattern::any(&n, "CORP-DC01"));
+        assert!(Pattern::any(&n, "CORP-DC01$"));
     }
 
     #[test]
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(m("*1", "WS11") && m("*1", "WS1") && !m("*1", "WS12"));
         assert!(m("10.*.5", "10.5.5.5") && m("10.*.5", "10.0.0.5") && !m("10.*.5", "10.0.0.50") && !m("10.*.5", "110.0.0.5"));
         assert!(m("ws*", "WS07") && !m("ws*", "DEVWS07"));
-        assert!(m("*srv*", "DEV-SRV01") && m("srv", "DEV-SRV01"));
+        assert!(m("*srv*", "WEB-SRV01") && m("srv", "WEB-SRV01"));
         assert!(m("=SRV01", "srv01") && !m("=SRV01", "SRV011") && !m("=SRV01", "XSRV01"));
         assert!(m("a*b*c", "aXbXc") && m("a*b*c", "abc") && !m("a*b*c", "acb") && !m("ab*b", "ab"));
         assert!(m("*a*a", "aa") && !m("*a*a", "a"));

@@ -3795,9 +3795,9 @@ mod tests {
         for (sc, si) in [("", ""), ("-", "-"), ("localhost", ""), ("", "127.0.0.1"), ("LOCAL", "::1"), ("SRV01", ""), ("srv01.corp.local", "-"), ("", "::ffff:127.0.0.1")] {
             assert_eq!(key("SRV01.corp.local", sc, si, "ana"), None, "{:?} {:?}", sc, si);
         }
-        // RDP as Windows logs it (lab, DEV-SRV01): the workstation is the
+        // RDP as Windows logs it (a lab server): the workstation is the
         // server itself and the address is the client's
-        assert_eq!(key("DEV-SRV01.dev.example.test", "DEV-SRV01", "10.10.0.37", "ryan.devlead"), k("10.10.0.37", "DEV-SRV01", "RYAN_DEVLEAD@CORP"));
+        assert_eq!(key("SRV01.dev.example.test", "SRV01", "192.0.2.37", "alice.smith"), k("192.0.2.37", "SRV01", "ALICE_SMITH@CORP"));
         // accounts of another alphabet stay themselves
         let a = key("SRV01", "WS07", "", "\u{43c}\u{430}\u{440}\u{438}\u{44f}").unwrap().2;
         let b = key("SRV01", "WS07", "", "\u{438}\u{432}\u{430}\u{43d}\u{430}").unwrap().2;

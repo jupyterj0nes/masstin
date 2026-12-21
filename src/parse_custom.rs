@@ -957,9 +957,9 @@ mod tests {
         text.lines().map(|l| l.to_string()).collect()
     }
 
-    const FORTI: &str = r#"date=2026-11-10 time=00:41:02 devname="FGT-LEO" type="event" subtype="vpn" action="ssl-login-fail" remip=203.0.113.45 user="admin" reason="sslvpn_login_permission_denied" msg="SSL user failed to logged in"
-date=2026-11-10 time=08:02:11 devname="FGT-LEO" type="event" subtype="vpn" action="tunnel-up" remip=198.51.100.7 user="ana.ruiz" tunneltype="ssl-web" group="vpn-users"
-date=2026-11-10 time=09:00:00 devname="FGT-LEO" type="event" subtype="system" action="update" msg="nothing to do with vpn""#;
+    const FORTI: &str = r#"date=2026-11-10 time=00:41:02 devname="FGT-HQ" type="event" subtype="vpn" action="ssl-login-fail" remip=203.0.113.45 user="admin" reason="sslvpn_login_permission_denied" msg="SSL user failed to logged in"
+date=2026-11-10 time=08:02:11 devname="FGT-HQ" type="event" subtype="vpn" action="tunnel-up" remip=198.51.100.7 user="ana.ruiz" tunneltype="ssl-web" group="vpn-users"
+date=2026-11-10 time=09:00:00 devname="FGT-HQ" type="event" subtype="system" action="update" msg="nothing to do with vpn""#;
 
     #[test]
     fn a_quoted_value_keeps_its_spaces() {
@@ -997,7 +997,7 @@ date=2026-11-10 time=09:00:00 devname="FGT-LEO" type="event" subtype="system" ac
         let rec = up.record.unwrap();
         assert_eq!(rec.event_type, "SUCCESSFUL_LOGON");
         assert_eq!(rec.ip_address, "198.51.100.7");
-        assert_eq!(rec.computer, "FGT-LEO");
+        assert_eq!(rec.computer, "FGT-HQ");
         assert_eq!(e.eval(&ls[2], "FGT.log", 3, "").verdict, Verdict::Rejected);
     }
 

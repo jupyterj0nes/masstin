@@ -3,7 +3,7 @@
 //!
 //! A timeline names the origin of a connection by its name when the event
 //! gives one and by its address when it does not, so one machine is often
-//! two nodes: `DEV-DC01` and `10.10.0.37`. Each half has part of the
+//! two nodes: `DC01` and `192.0.2.37`. Each half has part of the
 //! connections, and the hunt profiles two origins where there is one. The
 //! same-login test (`resolve`) folds an address into a name when the same
 //! login was recorded twice. This module adds the evidence that says it

@@ -48,7 +48,7 @@ The full design, with the reasons behind each choice, is in [docs/graph-hunt-sta
 
 ### Whose address is it: the host map
 
-A timeline names the origin of a connection by its name when the event gives one and by its address when it does not, so one machine is often two origins, `DEV-DC01` and `10.10.0.37`, each with part of its connections. The same-login test above folds an address into a name only when one login was recorded twice. The rest is in the timeline too, said outright, and `masstin -a host-map -f timeline.csv` shows it: one line per address, the host it is, the evidence, and how many rows have that address as their origin.
+A timeline names the origin of a connection by its name when the event gives one and by its address when it does not, so one machine is often two origins, `DC01` and `192.0.2.37`, each with part of its connections. The same-login test above folds an address into a name only when one login was recorded twice. The rest is in the timeline too, said outright, and `masstin -a host-map -f timeline.csv` shows it: one line per address, the host it is, the evidence, and how many rows have that address as their origin.
 
 | Evidence | What it is | Where it comes from |
 |---|---|---|

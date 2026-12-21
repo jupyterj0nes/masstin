@@ -313,8 +313,8 @@ mod tests {
 
     #[test]
     fn a_share_mounted_by_address_is_a_connection_to_it_not_from_it() {
-        let e = event("2026-11-16T08:59:03Z".into(), "10.10.0.37", r"\10.10.0.37\SYSVOL", "ryan.devlead", "DEV-SRV01", "ryan.devlead_NTUSER.DAT", false);
-        assert_eq!((e.computer.as_str(), e.workstation_name.as_str(), e.ip_address.as_str()), ("10.10.0.37", "DEV-SRV01", ""));
+        let e = event("2026-11-16T08:59:03Z".into(), "192.0.2.37", r"\192.0.2.37\SYSVOL", "alice.smith", "SRV01", "alice.smith_NTUSER.DAT", false);
+        assert_eq!((e.computer.as_str(), e.workstation_name.as_str(), e.ip_address.as_str()), ("192.0.2.37", "SRV01", ""));
     }
 
     /// A hive with a key that does not read: the shares that read come out of the copy
@@ -368,20 +368,24 @@ mod tests {
     }
 
     /// The hive of a lab user after a share was mapped by address as a drive
-    /// and opened in Explorer (DEV-DC01, 2026-11-16): `MASSTIN_MP2_LAB=<dir
-    /// with ryan.devlead_NTUSER.DAT and its logs>`. The share is a
-    /// connection from the machine of the hive to the server; the server's
+    /// and opened in Explorer: `MASSTIN_MP2_LAB=<dir with <user>_NTUSER.DAT
+    /// and its logs>`, and `MASSTIN_MP2_LAB_SERVER=<the address the share was
+    /// mapped by>`; skipped with a notice when either is unset. The share is
+    /// a connection from the machine of the hive to the server; the server's
     /// address is the destination and never the source.
     #[test]
     fn lab_hive_share_mapped_by_address() {
-        let Ok(dir) = std::env::var("MASSTIN_MP2_LAB") else { return };
-        let events = parse_mountpoints(Path::new(&dir), "DEV-DC01");
+        let (Ok(dir), Ok(server)) = (std::env::var("MASSTIN_MP2_LAB"), std::env::var("MASSTIN_MP2_LAB_SERVER")) else {
+            eprintln!("skipped: MASSTIN_MP2_LAB (the folder of the hive) and MASSTIN_MP2_LAB_SERVER (the address of the share) are not both set");
+            return;
+        };
+        let events = parse_mountpoints(Path::new(&dir), "DC01");
         for e in &events {
             println!("{} | dst {} | src {} / [{}] | {} | {}", e.time_created, e.computer, e.workstation_name, e.ip_address, e.target_user_name, e.detail);
         }
-        let by_ip: Vec<_> = events.iter().filter(|e| e.computer == "10.10.0.37").collect();
+        let by_ip: Vec<_> = events.iter().filter(|e| e.computer == server).collect();
         assert!(!by_ip.is_empty(), "the share mapped by address");
-        assert!(events.iter().all(|e| e.ip_address.is_empty() && e.workstation_name == "DEV-DC01"));
+        assert!(events.iter().all(|e| e.ip_address.is_empty() && e.workstation_name == "DC01"));
     }
 
     /// Real hive from the lab: `MASSTIN_MP2_FIXTURE=<dir with user_NTUSER.DAT and its logs>`.

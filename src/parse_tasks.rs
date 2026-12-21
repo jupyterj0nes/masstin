@@ -225,11 +225,11 @@ mod tests {
         // and go on under the one it was renamed to; a task registered after
         // the rename carries the new name, one registered before, the old
         let d = tmp("renamed");
-        task(&d, "AfterRename", "DEV-SRV01\\Administrator");
-        task(&d, "BeforeRename", "WIN-9NNLCJ81NUL\\Administrator");
+        task(&d, "AfterRename", "SRV01\\Administrator");
+        task(&d, "BeforeRename", "WIN-A1B2C3D4E5F\\Administrator");
         task(&d, "Remote", "OTHER-PC\\admin");
-        let own = vec!["WIN-9NNLCJ81NUL".to_string(), "DEV-SRV01.dev.corp.test".to_string()];
-        let r = parse_scheduled_tasks(&[d.to_string_lossy().to_string()], "DEV-SRV01.dev.corp.test", &own);
+        let own = vec!["WIN-A1B2C3D4E5F".to_string(), "SRV01.dev.corp.test".to_string()];
+        let r = parse_scheduled_tasks(&[d.to_string_lossy().to_string()], "SRV01.dev.corp.test", &own);
         assert_eq!(r.len(), 1, "{:?}", r.iter().map(|x| &x.detail).collect::<Vec<_>>());
         assert_eq!(r[0].workstation_name, "OTHER-PC");
         let _ = fs::remove_dir_all(&d);

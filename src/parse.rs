@@ -986,10 +986,10 @@ mod source_tests {
         assert_eq!(display_source(&format!(r"{}\tasks_extracted\partition_0\Microsoft\Windows\Evil\Task", t)), "HRServer.e01:tasks:Microsoft/Windows/Evil/Task");
         assert_eq!(display_source(&format!(r"{}\linux_logs_extracted\partition_2\var\log\auth.log", t)), "HRServer.e01:partition_2:/var/log/auth.log");
         assert_eq!(display_source("/tmp/masstin_linux_image_extract/srv.img/logs_extracted/partition_0/var/log/secure"), "srv.img:partition_0:/var/log/secure");
-        // as the run on a lab server wrote it (DEV-SRV01, -d C:, 2026-11-16)
+        // as the run on a lab server wrote it (-d C:)
         assert_eq!(display_source(r"C:\Temp\masstin_run_4242\masstin_image_extract\vol_C\vss_extracted\partition_0_vss_0\Security.evtx"), "vol_C:vss_0:Security.evtx");
         // carved: the image and the log the chunks belong to
-        assert_eq!(display_source(r"C:\Users\someone\AppData\Local\Temp\masstin_carve_extract\0_dev-srv01.vmdk\Microsoft-Windows-Eventlog.evtx"), "dev-srv01.vmdk:carved:Microsoft-Windows-Eventlog.evtx");
+        assert_eq!(display_source(r"C:\Users\someone\AppData\Local\Temp\masstin_carve_extract\0_srv01.vmdk\Microsoft-Windows-Eventlog.evtx"), "srv01.vmdk:carved:Microsoft-Windows-Eventlog.evtx");
         // the evidence where it sits, as it always was
         for p in [r"D:\evidence\case\Windows\System32\winevt\Logs\Security.evtx", r"D:\triage.zip -> logs/Security.evtx", "lnx01-logs.tgz:var/log/auth.log", ""] {
             assert_eq!(display_source(p), p);
@@ -4067,7 +4067,7 @@ mod tests {
     }
 
     /// Lines as Windows Server 2019's sshd writes them (one process per
-    /// connection, from a RangeForge lab): the session end carries no user.
+    /// connection, from a lab): the session end carries no user.
     #[test]
     fn openssh_windows_session_ends_take_the_account_of_their_accepted() {
         let (build, map) = family_for_channel("OpenSSH/Operational", "4").unwrap();

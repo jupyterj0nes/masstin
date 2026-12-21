@@ -641,7 +641,7 @@ mod host_and_address_tests {
     fn a_short_name_and_its_fqdn_are_one_machine() {
         assert!(same_host("SRV01", "srv01"));
         assert!(same_host("SRV01.corp.local", "SRV01"));
-        assert!(same_host("dev-dc01", "DEV-DC01.dev.leoncorp.test"));
+        assert!(same_host("dc01", "DC01.corp.example.test"));
         assert!(same_host("SRV01.corp.local.", "srv01.CORP.local"));
         // two domains, two hosts; a prefix is not a name; an address is not a name
         assert!(!same_host("SRV01.corp.local", "SRV01.other.local"));
@@ -652,7 +652,7 @@ mod host_and_address_tests {
         assert!(!same_host("", "SRV01.corp.local"));
     }
 
-    /// As a domain member logs itself (lab, DEV-DC01): `Computer` fully
+    /// As a domain member logs itself (a lab domain controller): `Computer` fully
     /// qualified, `WorkstationName` short, no address.
     #[test]
     fn a_domain_member_logging_on_to_itself_is_local() {
@@ -663,8 +663,8 @@ mod host_and_address_tests {
             event_id: "4624".into(),
             subject_user_name: String::new(),
             subject_domain_name: String::new(),
-            target_user_name: "DEV-DC01$".into(),
-            target_domain_name: "DEV".into(),
+            target_user_name: "DC01$".into(),
+            target_domain_name: "CORP".into(),
             logon_type: lt.into(),
             workstation_name: ws.into(),
             ip_address: ip.into(),
@@ -672,11 +672,11 @@ mod host_and_address_tests {
             filename: "Security.evtx".into(),
             detail: String::new(),
         };
-        assert!(classify_local(&ld("DEV-DC01.dev.leoncorp.test", "DEV-DC01", "-", "3")).is_some());
-        assert!(classify_local(&ld("DEV-DC01.dev.leoncorp.test", "DEV-DC01", "::ffff:127.0.0.1", "3")).is_some());
+        assert!(classify_local(&ld("DC01.corp.example.test", "DC01", "-", "3")).is_some());
+        assert!(classify_local(&ld("DC01.corp.example.test", "DC01", "::ffff:127.0.0.1", "3")).is_some());
         // from another machine, or from an address: kept
-        assert!(classify_local(&ld("DEV-DC01.dev.leoncorp.test", "DEV-SRV01", "-", "3")).is_none());
-        assert!(classify_local(&ld("DEV-DC01.dev.leoncorp.test", "DEV-DC01", "10.10.0.38", "3")).is_none());
+        assert!(classify_local(&ld("DC01.corp.example.test", "SRV01", "-", "3")).is_none());
+        assert!(classify_local(&ld("DC01.corp.example.test", "DC01", "192.0.2.38", "3")).is_none());
     }
 
     #[test]

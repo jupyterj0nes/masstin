@@ -532,8 +532,8 @@ mod tests {
     #[test]
     fn the_volume_of_a_path() {
         assert_eq!(volume_key(Path::new(r"c:\Users\x\AppData\Local\Temp")), "C:");
-        assert_eq!(volume_key(Path::new("D:/demo")), "D:");
-        assert_eq!(volume_key(Path::new(r"\\?\D:\demo")), "D:");
+        assert_eq!(volume_key(Path::new("D:/data")), "D:");
+        assert_eq!(volume_key(Path::new(r"\\?\D:\data")), "D:");
         assert_eq!(volume_key(Path::new(r"\\server\share\case\x")), r"\\server\share");
     }
 
